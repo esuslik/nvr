@@ -27,6 +27,51 @@
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
+/* Единые тонкие полосы прокрутки в тёмной теме портала.
+   scrollbar-width/color ограничиваем браузерами без ::-webkit-scrollbar (Firefox):
+   в Chromium 121+ они перекрывают псевдоэлементы и возвращают угловатый системный
+   ползунок со стрелками вместо скруглённого. */
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--accent);
+  border: 1px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: var(--accent-hover);
+}
+
+::-webkit-scrollbar-corner,
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+  background: transparent;
+}
+
 body {
   font-family: var(--font);
   background: var(--bg-primary);
@@ -153,11 +198,12 @@ select optgroup {
   border-radius: var(--radius);
   padding: 20px;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
 .grid { display: grid; gap: 20px; }
 .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.grid-3 { grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); }
 .grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 
 /* Двухколоночные страницы с боковой панелью фиксированной ширины. Инлайновый
@@ -233,6 +279,8 @@ tr:hover td { background: var(--bg-hover); }
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
   margin-bottom: 28px;
 }
 .page-header h1 { font-size: 24px; font-weight: 700; }
@@ -270,6 +318,9 @@ tr:hover td { background: var(--bg-hover); }
 .video-placeholder {
   background: #000;
   border-radius: var(--radius);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   aspect-ratio: 16/9;
   display: flex;
   align-items: center;
@@ -285,6 +336,7 @@ tr:hover td { background: var(--bg-hover); }
   position: fixed; inset: 0;
   background: rgba(0,0,0,0.6);
   display: flex; align-items: center; justify-content: center;
+  padding: 16px;
   z-index: 100;
 }
 .modal {
@@ -298,7 +350,18 @@ tr:hover td { background: var(--bg-hover); }
 }
 .modal h2 { margin-bottom: 20px; }
 .modal label { display: block; margin-bottom: 4px; font-size: 13px; color: var(--text-secondary); }
-.modal input, .modal select { width: 100%; margin-bottom: 14px; }
+/* Не растягиваем флажки и радиокнопки на всю ширину модального окна:
+   раньше правило ломало формы с чекбоксами, сдвигая галочку в центр и
+   зажимая подпись справа в узкую колонку. */
+.modal input:not([type="checkbox"]):not([type="radio"]),
+.modal select { width: 100%; margin-bottom: 14px; }
+.modal input[type="checkbox"],
+.modal input[type="radio"] {
+  width: auto;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
 
 /* Кнопка закрытия и шапка/подвал модального окна */
 .modal-header {
@@ -373,6 +436,8 @@ tr:hover td { background: var(--bg-hover); }
 /* Camera card hover */
 .camera-card {
   transition: transform 0.2s, border-color 0.2s;
+  min-width: 0;
+  overflow: hidden;
 }
 .camera-card:hover {
   transform: translateY(-2px);
@@ -395,6 +460,76 @@ tr:hover td { background: var(--bg-hover); }
   height: 100%;
   max-height: 100%;
   aspect-ratio: auto;
+}
+
+/* В ячейке живой сетки плеер заполняет выделенную ячейку целиком, не распирая
+   колонку соотношением сторон 16:9 при сжатии окна браузера. */
+.video-player-wrapper.grid-live-fill {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  aspect-ratio: auto;
+}
+
+.grid-page-root {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 32px);
+}
+
+.grid-workspace {
+  display: flex;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+
+.grid-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.grid-cells {
+  flex: 1;
+  display: grid;
+  gap: 8px;
+  min-height: 0;
+}
+
+.grid-sidebar {
+  width: 260px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--card-bg, #131a22);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+@media (max-width: 960px) {
+  .grid-page-root {
+    height: auto;
+    min-height: calc(100vh - 32px);
+  }
+  .grid-workspace {
+    flex-direction: column;
+  }
+  .grid-stage {
+    min-height: 320px;
+  }
+  .grid-cells {
+    grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)) !important;
+    grid-template-rows: none !important;
+    grid-auto-rows: minmax(170px, auto);
+  }
+  .grid-sidebar {
+    width: 100%;
+    max-height: 260px;
+  }
 }
 
 .video-player {

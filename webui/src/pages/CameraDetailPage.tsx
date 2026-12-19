@@ -23,7 +23,9 @@ import CameraImageProfilePanel from '../components/CameraImageProfilePanel'
 import OpenIPCOnly from '../components/OpenIPCOnly'
 import VendorBadge from '../components/VendorBadge'
 import CameraNetworkCard from '../components/CameraNetworkCard'
+import { buildCameraWebUrl } from '../utils/cameraCatalog'
 import CameraDeviceCard from '../components/CameraDeviceCard'
+import GroupCamerasCard from '../components/GroupCamerasCard'
 import {
   ArrowLeft, RefreshCw, Wifi, WifiOff, Radio, Info,
   Eye, Settings, AlertTriangle, Pencil, RotateCw, Power, PowerOff, Loader2, Crosshair, Volume2, Sliders,
@@ -51,25 +53,49 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
   const navigate = useNavigate()
   const { t } = useTranslation()
   const toast = useToast()
-  // Вкладки показываем по правам: настройки камеры, детекция и звук —
-  // разные права, и у диспетчера из них есть только просмотр.
+  // Вкладки и карточки показываем строго по правам: настройки камеры,
+  // детекция, запись, звук, логи, коммутаторы и PTZ — разные права.
   const { can } = usePermissions()
+  const canManageCamera = can('cameras.manage')
+  const canViewEvents = can('events.view')
+  const canManageDetection = can('detection.manage')
+  const canTalkAudio = can('audio.talk')
+  const canViewLogs = can('logs.view')
+  const canManageSwitches = can('switches.manage')
+  const canControlPTZ = can('ptz.control')
+  // Вкладку «Звук» показываем для настройки (cameras.manage) или живой речи
+  // (audio.talk). Обычное прослушивание доступно кнопкой громкости в плеере.
+  const showAudioTab = canManageCamera || canTalkAudio
   const [tab, setTab] = useState<'live' | 'events' | 'ask' | 'detection' | 'recording' | 'audio' | 'settings' | 'advanced'>('live')
   // Команда разговора от оболочки настольного приложения. undefined —
   // обычный браузер, где панель разговора живёт сама по себе.
   const [talkWanted, setTalkWanted] = useState<boolean | undefined>(undefined)
 
   // Кнопка «Разговор» в заголовке окна приложения переключает панель
-  // разговора. Заодно открываем вкладку «Звук»: панель живёт там, и без
-  // этого разговор включался бы невидимо для оператора.
+  // разговора. Заодно открываем вкладку «Звук», если она доступна по правам.
   useEffect(() => {
     return onHostToggleTalk((active) => {
       setTalkWanted(active)
-      if (active) {
+      if (active && showAudioTab) {
         setTab('audio')
       }
     })
-  }, [])
+  }, [showAudioTab])
+
+  // Если текущая вкладка недоступна по правам (например, после загрузки
+  // профиля), возвращаем оператора на «Живой поток».
+  useEffect(() => {
+    const allowed =
+      tab === 'live' ||
+      (tab === 'events' && canViewEvents) ||
+      (tab === 'ask' && canViewEvents) ||
+      (tab === 'detection' && canManageDetection) ||
+      (tab === 'recording' && canManageDetection) ||
+      (tab === 'audio' && showAudioTab) ||
+      (tab === 'settings' && canManageCamera) ||
+      (tab === 'advanced' && canManageCamera)
+    if (!allowed) setTab('live')
+  }, [tab, canViewEvents, canManageDetection, showAudioTab, canManageCamera])
   const [streamInfo, setStreamInfo] = useState<StreamInfo | null>(null)
   const [showEdit, setShowEdit] = useState(false)
   // Какой поток показываем в плеере: основной или дополнительный.
@@ -126,6 +152,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
   const [plateStream, setPlateStream] = useState<'main' | 'sub'>('sub')
   const [detectStream, setDetectStream] = useState<'main' | 'sub'>('sub')
   useEffect(() => {
+    if (!canManageDetection) return
     detectionEnginesAPI.get()
       .then((res) => {
         const s = res.data?.settings?.plate_source_stream
@@ -143,7 +170,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
           /* То же: при неудаче остаётся субпоток. */
         })
     }
-  }, [id])
+  }, [id, canManageDetection])
 
   // Основной поток — это и есть обычный снимок камеры, поэтому параметр
   // stream=sub нужен только для субпотока.
@@ -163,7 +190,10 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
     data: eventsData,
     loading: eventsLoading,
     refetch: refetchEvents,
-  } = useAsync<any>(() => eventsAPI.list({ camera_id: id, page_size: 10 }), [id])
+  } = useAsync<any>(
+    () => (canViewEvents ? eventsAPI.list({ camera_id: id, page_size: 10 }) : Promise.resolve({ data: { events: [], total: 0 } } as any)),
+    [id, canViewEvents],
+  )
 
   // Загружаем stream-информацию
   const loadStream = () => {
@@ -211,20 +241,28 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
   useEffect(() => {
     loadStream()
     if (!isOpenIPC) return
-    loadNTP()
-    loadLogRemote()
-    loadMajestic()
-  }, [id, isOpenIPC])
+    if (canManageCamera) {
+      loadNTP()
+      loadMajestic()
+    }
+    if (canViewLogs) {
+      loadLogRemote()
+    }
+  }, [id, isOpenIPC, canManageCamera, canViewLogs])
 
   const events: DetectionEvent[] = eventsData?.events || []
 
   const handleRefresh = async () => {
-    await Promise.all([refetch(), refetchEvents()])
+    await Promise.all([refetch(), canViewEvents ? refetchEvents() : Promise.resolve()])
     loadStream()
     if (isOpenIPC) {
-      loadNTP()
-      loadLogRemote()
-      loadMajestic()
+      if (canManageCamera) {
+        loadNTP()
+        loadMajestic()
+      }
+      if (canViewLogs) {
+        loadLogRemote()
+      }
     }
     toast.success(t('cameraPage.dataUpdated'))
   }
@@ -453,19 +491,22 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
             {isDisabled ? t('cameraPage.disabledHint') : isOnline ? t('cameraPage.active') : t('cameraPage.offline')}
           </p>
         </div>
-        <button
-          className={camera.enabled ? 'btn btn-outline btn-sm' : 'btn btn-primary btn-sm'}
-          onClick={toggleEnabled}
-          disabled={toggling}
-          style={{ marginRight: 8 }}
-        >
-          {toggling ? <Loader2 size={16} className="spin" /> : camera.enabled ? <PowerOff size={16} /> : <Power size={16} />}
-          {camera.enabled ? t('cameraPage.disable') : t('cameraPage.enable')}
-        </button>
-        <button className="btn btn-outline btn-sm" onClick={handleRefresh}>
-          <RefreshCw size={16} />
-          {t('cameraPage.refresh')}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {canManageCamera && (
+            <button
+              className={camera.enabled ? 'btn btn-outline btn-sm' : 'btn btn-primary btn-sm'}
+              onClick={toggleEnabled}
+              disabled={toggling}
+            >
+              {toggling ? <Loader2 size={16} className="spin" /> : camera.enabled ? <PowerOff size={16} /> : <Power size={16} />}
+              {camera.enabled ? t('cameraPage.disable') : t('cameraPage.enable')}
+            </button>
+          )}
+          <button className="btn btn-outline btn-sm" onClick={handleRefresh}>
+            <RefreshCw size={16} />
+            {t('cameraPage.refresh')}
+          </button>
+        </div>
       </div>
 
       <div className="grid layout-detail">
@@ -549,7 +590,8 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
 
           {/* Табы: Live / События */}
           <div className="card">
-            <div style={{ display: 'flex', gap: 4, marginBottom: 16 }}>
+            {/* Табы: показываем только разделы, доступные пользователю по правам */}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 16 }}>
               <button
                 className={`btn ${tab === 'live' ? 'btn-primary' : 'btn-outline'} btn-sm`}
                 onClick={() => setTab('live')}
@@ -557,66 +599,61 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
                 <Radio size={14} />
                 {t('cameraPage.tabLive')}
               </button>
-              <button
-                className={`btn ${tab === 'events' ? 'btn-primary' : 'btn-outline'} btn-sm`}
-                onClick={() => setTab('events')}
-              >
-                <AlertTriangle size={14} />
-                {t('cameraPage.tabEvents', { count: eventsData?.total || 0 })}
-              </button>
-              {/* «Спросить» — вопросы по этой камере. Камера известна из
-                  карточки, поэтому её не нужно называть словами: голосовое
-                  распознавание путает названия, и без области вопросы
-                  уходили не туда. */}
-              <button
-                className={`btn ${tab === 'ask' ? 'btn-primary' : 'btn-outline'} btn-sm`}
-                onClick={() => setTab('ask')}
-              >
-                <MessageCircle size={14} />
-                {t('cameraPage.tabAsk')}
-              </button>
-              <button
-                className={`btn ${tab === 'detection' ? 'btn-primary' : 'btn-outline'} btn-sm`}
-                onClick={() => setTab('detection')}
-                hidden={!can('detection.manage')}
-              >
-                <Crosshair size={14} />
-                {t('cameraPage.tabDetection')}
-              </button>
-              {/* Запись отдельной вкладкой: раньше режим записи лежал внутри
-                  детекции, хотя нужен и там, где детекция не настроена
-                  вовсе — например при непрерывной записи. */}
-              <button
-                className={`btn ${tab === 'recording' ? 'btn-primary' : 'btn-outline'} btn-sm`}
-                onClick={() => setTab('recording')}
-                hidden={!can('detection.manage')}
-              >
-                <Video size={14} />
-                {t('cameraPage.tabRecording')}
-              </button>
-              <button
-                className={`btn ${tab === 'audio' ? 'btn-primary' : 'btn-outline'} btn-sm`}
-                onClick={() => setTab('audio')}
-                hidden={!can('audio.listen')}
-              >
-                <Volume2 size={14} />
-                {t('cameraPage.tabAudio')}
-              </button>
-              <button
-                className={`btn ${tab === 'settings' ? 'btn-primary' : 'btn-outline'} btn-sm`}
-                onClick={() => setTab('settings')}
-                hidden={!can('cameras.manage')}
-              >
-                <Sliders size={14} />
-                {t('cameraPage.tabSettings')}
-              </button>
-              {/* Все настройки прошивки: состав полей приходит от самой
-                  камеры, поэтому здесь есть всё, что она поддерживает.
-
-                  Кнопку показываем только на OpenIPC. На чужой камере
-                  схему настроек взять негде, и кнопка вела бы в пустоту:
-                  оператор нажал бы и решил, что камера не отвечает. */}
-              {isOpenIPC && can('cameras.manage') && (
+              {canViewEvents && (
+                <button
+                  className={`btn ${tab === 'events' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                  onClick={() => setTab('events')}
+                >
+                  <AlertTriangle size={14} />
+                  {t('cameraPage.tabEvents', { count: eventsData?.total || 0 })}
+                </button>
+              )}
+              {canViewEvents && (
+                <button
+                  className={`btn ${tab === 'ask' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                  onClick={() => setTab('ask')}
+                >
+                  <MessageCircle size={14} />
+                  {t('cameraPage.tabAsk')}
+                </button>
+              )}
+              {canManageDetection && (
+                <button
+                  className={`btn ${tab === 'detection' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                  onClick={() => setTab('detection')}
+                >
+                  <Crosshair size={14} />
+                  {t('cameraPage.tabDetection')}
+                </button>
+              )}
+              {canManageDetection && (
+                <button
+                  className={`btn ${tab === 'recording' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                  onClick={() => setTab('recording')}
+                >
+                  <Video size={14} />
+                  {t('cameraPage.tabRecording')}
+                </button>
+              )}
+              {showAudioTab && (
+                <button
+                  className={`btn ${tab === 'audio' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                  onClick={() => setTab('audio')}
+                >
+                  <Volume2 size={14} />
+                  {t('cameraPage.tabAudio')}
+                </button>
+              )}
+              {canManageCamera && (
+                <button
+                  className={`btn ${tab === 'settings' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                  onClick={() => setTab('settings')}
+                >
+                  <Sliders size={14} />
+                  {t('cameraPage.tabSettings')}
+                </button>
+              )}
+              {isOpenIPC && canManageCamera && (
                 <button
                   className={`btn ${tab === 'advanced' ? 'btn-primary' : 'btn-outline'} btn-sm`}
                   onClick={() => setTab('advanced')}
@@ -629,39 +666,43 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
 
             {tab === 'live' && (
               <div>
-                <h3 style={{ fontSize: 15, marginBottom: 12 }}>{t('cameraPage.mainStream')}</h3>
-                <div className="info-grid" style={{ marginBottom: 16 }}>
-                  <InfoRow label="RTSP" value={streamInfo?.main_rtsp_url || camera.main_stream || camera.rtsp_url || '—'} mono />
-                  <InfoRow label="MSE" value={streamInfo?.mse_url || '—'} mono />
-                  <InfoRow label="WebRTC" value={streamInfo?.webrtc_url || '—'} mono />
-                  <InfoRow label={t('cameraPage.lStatus')} value={streamInfo?.mse_url ? t('cameraPage.available') : t('cameraPage.unavailable')} />
-                </div>
+                {canManageCamera && (
+                  <>
+                    <h3 style={{ fontSize: 15, marginBottom: 12 }}>{t('cameraPage.mainStream')}</h3>
+                    <div className="info-grid" style={{ marginBottom: 16 }}>
+                      <InfoRow label="RTSP" value={streamInfo?.main_rtsp_url || camera.main_stream || camera.rtsp_url || '—'} mono />
+                      <InfoRow label="MSE" value={streamInfo?.mse_url || '—'} mono />
+                      <InfoRow label="WebRTC" value={streamInfo?.webrtc_url || '—'} mono />
+                      <InfoRow label={t('cameraPage.lStatus')} value={streamInfo?.mse_url ? t('cameraPage.available') : t('cameraPage.unavailable')} />
+                    </div>
 
-                <h3 style={{ fontSize: 15, marginBottom: 12, color: 'var(--accent)' }}>{t('cameraPage.subStream')}</h3>
-                <div className="info-grid" style={{ marginBottom: 16 }}>
-                  <InfoRow label="RTSP" value={streamInfo?.sub_rtsp_url || camera.sub_stream || '—'} mono />
-                  <InfoRow label="MSE" value={streamInfo?.sub_mse_url || '—'} mono />
-                  <InfoRow label={t('cameraPage.lPurpose')} value={t('cameraPage.purposeSub')} />
-                  <InfoRow label={t('cameraPage.lStatus')} value={streamInfo?.sub_mse_url ? t('cameraPage.available') : t('cameraPage.unavailable')} />
-                </div>
+                    <h3 style={{ fontSize: 15, marginBottom: 12, color: 'var(--accent)' }}>{t('cameraPage.subStream')}</h3>
+                    <div className="info-grid" style={{ marginBottom: 16 }}>
+                      <InfoRow label="RTSP" value={streamInfo?.sub_rtsp_url || camera.sub_stream || '—'} mono />
+                      <InfoRow label="MSE" value={streamInfo?.sub_mse_url || '—'} mono />
+                      <InfoRow label={t('cameraPage.lPurpose')} value={t('cameraPage.purposeSub')} />
+                      <InfoRow label={t('cameraPage.lStatus')} value={streamInfo?.sub_mse_url ? t('cameraPage.available') : t('cameraPage.unavailable')} />
+                    </div>
+                  </>
+                )}
 
                 <h3 style={{ fontSize: 15, marginBottom: 12 }}>{t('cameraPage.generalInfo')}</h3>
                 <div className="info-grid">
                   <InfoRow label={t('cameraPage.lStreamStatus')} value={streamInfo?.status || camera.status} />
-                  {camera.ip && <InfoRow label={t('cameraPage.lIp')} value={camera.ip} mono />}
-                  {camera.wg_ip && <InfoRow label={t('cameraPage.lWgIp')} value={camera.wg_ip} mono />}
-                  {camera.mac && <InfoRow label={t('cameraPage.lMac')} value={camera.mac} mono />}
-                  {camera.firmware && <InfoRow label={t('cameraPage.lFirmware')} value={camera.firmware} />}
-                  {streamInfo?.snapshot_url && <InfoRow label={t('cameraPage.lSnapshot')} value={streamInfo.snapshot_url} mono />}
+                  {canManageCamera && camera.ip && <InfoRow label={t('cameraPage.lIp')} value={camera.ip} mono />}
+                  {canManageCamera && camera.wg_ip && <InfoRow label={t('cameraPage.lWgIp')} value={camera.wg_ip} mono />}
+                  {canManageCamera && camera.mac && <InfoRow label={t('cameraPage.lMac')} value={camera.mac} mono />}
+                  {canManageCamera && camera.firmware && <InfoRow label={t('cameraPage.lFirmware')} value={camera.firmware} />}
+                  {canManageCamera && streamInfo?.snapshot_url && <InfoRow label={t('cameraPage.lSnapshot')} value={streamInfo.snapshot_url} mono />}
                 </div>
               </div>
             )}
 
-            {tab === 'ask' && camera && (
+            {tab === 'ask' && canViewEvents && camera && (
               <CameraAssistant cameraId={camera.id} cameraName={camera.name} />
             )}
 
-            {tab === 'events' && (
+            {tab === 'events' && canViewEvents && (
               <div>
                 {events.length === 0 ? (
                   <div style={{ textAlign: 'center', padding: 24, color: 'var(--text-secondary)' }}>
@@ -713,7 +754,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
               </div>
             )}
 
-            {tab === 'detection' && (
+            {tab === 'detection' && canManageDetection && (
               <div>
                 <DetectionSettingsPanel cameraId={camera.id} snapshotUrl={snapshotUrl} zoneSnapshotUrl={zoneSnapshotUrl} plateSnapshotUrl={plateSnapshotUrl} />
                 {/* Наложение на видео: что показывать и где. Настройка на
@@ -738,18 +779,18 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
               </div>
             )}
 
-            {tab === 'recording' && <RecordingSettingsPanel cameraId={camera.id} />}
+            {tab === 'recording' && canManageDetection && <RecordingSettingsPanel cameraId={camera.id} />}
 
-            {tab === 'audio' && (
+            {tab === 'audio' && showAudioTab && (
               <AudioSettingsPanel cameraId={camera.id} talkWanted={talkWanted} />
             )}
 
-            {tab === 'settings' && <CameraSettingsPanel cameraId={camera.id} />}
+            {tab === 'settings' && canManageCamera && <CameraSettingsPanel cameraId={camera.id} />}
 
             {/* Настройки по схеме камеры: состав полей приходит
                 с устройства, поэтому здесь есть всё, что поддерживает
                 эта прошивка — и ничего лишнего. */}
-            {tab === 'advanced' && (
+            {tab === 'advanced' && isOpenIPC && canManageCamera && (
               <OpenIPCOnly vendor={camera.vendor} title={t('cameraPage.firmwareSettings')}>
                 <CameraConfigPanel cameraId={camera.id} />
               </OpenIPCOnly>
@@ -759,6 +800,12 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
 
         {/* Боковая панель */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {/* Быстрое переключение между камерами той же группы */}
+          <GroupCamerasCard
+            currentCameraId={camera.id}
+            primaryGroupId={camera.primary_group_id}
+          />
+
           {/* Статус */}
           <div className="card">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16, fontSize: 15 }}>
@@ -769,17 +816,43 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
             <InfoRow label={t('cameraPage.lAdded')} value={new Date(camera.created_at).toLocaleDateString()} />
             <InfoRow label={t('cameraPage.lUpdated')} value={new Date(camera.updated_at).toLocaleDateString()} />
             <InfoRow label={t('cameraPage.lSite')} value={camera.site_id?.slice(0, 8) || '—'} />
+            {canManageCamera && camera.ip && Number(camera.settings?.web_port) > 0 && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 8, fontSize: 13 }}>
+                <span style={{ color: 'var(--text-secondary)' }}>Web</span>
+                <a
+                  href={buildCameraWebUrl(
+                    camera.ip.split(':')[0],
+                    String(camera.settings?.web_protocol || 'http'),
+                    Number(camera.settings?.web_port),
+                    String(camera.settings?.web_path || '/'),
+                  )}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ fontFamily: 'ui-monospace, monospace', fontSize: 12 }}
+                >
+                  {String(camera.settings?.web_protocol || 'http')}://{camera.ip.split(':')[0]}:{String(camera.settings?.web_port)}
+                </a>
+              </div>
+            )}
+            {canManageCamera && camera.ip && Number(camera.settings?.ssh_port) > 0 && (
+              <InfoRow
+                label="SSH"
+                value={`ssh ${String(camera.settings?.username || 'root')}@${camera.ip.split(':')[0]} -p ${String(camera.settings?.ssh_port)}`}
+                mono
+              />
+            )}
           </div>
 
-          {/* Подключение к коммутатору: видно питание и связь на порту.
-              Стоит рядом со статусом, потому что отвечает на тот же вопрос
-              «камера работает?», но со стороны сети, а не устройства. */}
-          <CameraNetworkCard cameraID={camera.id} cameraOnline={isOnline} />
+          {/* Подключение к коммутатору и привязка порта требуют switches.manage. */}
+          {canManageSwitches && (
+            <CameraNetworkCard cameraID={camera.id} cameraOnline={isOnline} />
+          )}
 
-          {/* Что камера сообщает о себе сама — паспорт, состояние, потоки
-              и перезагрузка. Здесь же, потому что это следующий шаг после
-              «камера в сети и порт в порядке»: что именно за устройство. */}
-          <CameraDeviceCard cameraID={camera.id} vendor={camera.vendor} />
+          {/* Паспорт, потоки и перезагрузка устройства по API доступны только
+              управляющим камерами. */}
+          {canManageCamera && (
+            <CameraDeviceCard cameraID={camera.id} vendor={camera.vendor} />
+          )}
 
           {/* Действия */}
           <div className="card">
@@ -788,34 +861,37 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
               {t('cameraPage.actions')}
             </h3>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {can('cameras.manage') && (
-              <button className="btn btn-outline btn-sm" onClick={() => setShowEdit(true)}>
-                <Pencil size={14} />
-                {t('cameraPage.edit')}
-              </button>
+              {canManageCamera && (
+                <button className="btn btn-outline btn-sm" onClick={() => setShowEdit(true)}>
+                  <Pencil size={14} />
+                  {t('cameraPage.edit')}
+                </button>
               )}
               <button className="btn btn-outline btn-sm" onClick={handleRefresh}>
                 <RefreshCw size={14} />
                 {t('cameraPage.refresh')}
               </button>
-              <button
-                className="btn btn-outline btn-sm"
-                style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
-                onClick={() => {
-                  if (confirm(t('cameraPage.confirmDelete'))) {
-                    camerasAPI.delete(id!).then(() => {
-                      toast.success(t('cameraPage.deleted'))
-                      navigate('/cameras')
-                    }).catch(() => toast.error(t('cameraPage.deleteFailed')))
-                  }
-                }}
-              >
-                {t('cameraPage.deleteCamera')}
-              </button>
+              {canManageCamera && (
+                <button
+                  className="btn btn-outline btn-sm"
+                  style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
+                  onClick={() => {
+                    if (confirm(t('cameraPage.confirmDelete'))) {
+                      camerasAPI.delete(id!).then(() => {
+                        toast.success(t('cameraPage.deleted'))
+                        navigate('/cameras')
+                      }).catch(() => toast.error(t('cameraPage.deleteFailed')))
+                    }
+                  }}
+                >
+                  {t('cameraPage.deleteCamera')}
+                </button>
+              )}
             </div>
           </div>
 
           {/* Управление камерой через API прошивки */}
+          {canManageCamera && (
           <div className="card">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, fontSize: 15 }}>
               <Power size={18} style={{ color: 'var(--warning)' }} />
@@ -871,12 +947,14 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
               </p>
             )}
           </div>
+          )}
 
           {/* Время камеры.
               Камера ставит время в OSD и метки кадров: если оно уходит,
               в архиве оказывается неверная дата. По умолчанию камеры
               OpenIPC берут время у публичных серверов в интернете —
               здесь видно, так ли это, и можно перевести на наш сервер. */}
+          {canManageCamera && (
           <OpenIPCOnly vendor={camera.vendor} title={t('cameraPage.cameraTime')}>
           <div className="card">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, fontSize: 15 }}>
@@ -956,12 +1034,14 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
             )}
           </div>
           </OpenIPCOnly>
+          )}
 
           {/* Логи камеры.
               Лог в самой камере живёт в оперативной памяти и затирается
               по кругу: когда камера виснет и её перезагружают, объяснение
               пропадает вместе с буфером. Здесь включается отправка логов
               на сервер, где они переживут и перезагрузку, и саму камеру. */}
+          {canViewLogs && (
           <OpenIPCOnly vendor={camera.vendor} title={t('cameraPage.logsTitle')}>
           <div className="card">
             <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, fontSize: 15 }}>
@@ -1005,6 +1085,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
                   )}
                 </div>
 
+                {canManageCamera && (
                 <button
                   className="btn btn-outline btn-sm"
                   style={{ marginTop: 12, width: '100%' }}
@@ -1018,6 +1099,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
                       ? t('cameraPage.disableLogs')
                       : t('cameraPage.enableLogs')}
                 </button>
+                )}
 
                 {logRemote.enabled && !logRemote.our_server && (
                   <p style={{ fontSize: 11, color: 'var(--warning)', marginTop: 8 }}>
@@ -1036,13 +1118,14 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
             </p>
           </div>
           </OpenIPCOnly>
+          )}
 
           {/* Состояние стримера.
               Веб-интерфейс встроен в сам Majestic, поэтому при его падении
               пропадает и страница камеры. Здесь видно, что стример упал,
               что сервер его уже поднимает и сколько раз это случалось —
               то есть понятно, ждать или ехать к камере. */}
-          {isOpenIPC && majestic && majestic.last_state && (
+          {canManageCamera && isOpenIPC && majestic && majestic.last_state && (
             <div className="card">
               <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, fontSize: 15 }}>
                 <Activity size={18} style={{ color: 'var(--primary)' }} />
@@ -1151,8 +1234,8 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
             </div>
           )}
 
-          {/* PTZ-пульт: показываем только для поворотных камер */}
-          {camera.ptz && isOnline && <PTZPanel cameraId={camera.id} />}
+          {/* PTZ-пульт: показываем только для поворотных камер и при праве ptz.control */}
+          {camera.ptz && isOnline && canControlPTZ && <PTZPanel cameraId={camera.id} />}
         </div>
       </div>
 

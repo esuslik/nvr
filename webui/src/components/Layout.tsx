@@ -4,9 +4,9 @@ import { useAuth } from '../hooks/useApi'
 import { usePermissions } from '../context/PermissionsContext'
 import {
   LayoutDashboard, Video, AlertTriangle, HardDrive,
-  Shield, LogOut, Camera, Search, Settings, ScanFace, Volume2, Share2,
-  LayoutGrid, Bell, Server, ScrollText, Activity, Users, Map, EthernetPort, UserCog,
-  PhoneCall, Cpu, BarChart3, Bot, BellRing, ShieldAlert, Footprints, Flame
+  Shield, LogOut, Camera, Search, ScanFace, Volume2, Share2,
+  LayoutGrid, Server, ScrollText, Activity, Users, Map, EthernetPort,
+  PhoneCall, BarChart3, BellRing, ShieldAlert, Footprints, Flame
 } from 'lucide-react'
 
 // Ключи перевода, а не готовые подписи: подпись берётся из словаря
@@ -43,9 +43,6 @@ const navItems = [
   // одной и той же ситуации — сначала смотрят логи, потом стример.
   { to: '/majestic', icon: Activity, key: 'nav.majestic', perm: 'cameras.manage' },
   { to: '/recognition', icon: ScanFace, key: 'nav.recognition', perm: 'events.view' },
-  // Детекция рядом с распознаванием: там справочники лиц и номеров,
-  // здесь — движки, на которых всё это считается.
-  { to: '/detection', icon: Cpu, key: 'nav.detection', perm: 'settings.manage' },
   { to: '/acs', icon: Shield, key: 'nav.acs', perm: 'acs.view' },
   // Планы помещений: схемы этажей с расстановкой устройств. Отдельно от
   // СКУД: там права и доступы, здесь место и состояние оборудования.
@@ -59,16 +56,9 @@ const navItems = [
   // разные вещи — здесь звонки, там карты и двери.
   { to: '/intercom', icon: PhoneCall, key: 'nav.intercom', perm: 'sip.view' },
   { to: '/external-access', icon: Share2, key: 'nav.externalAccess', perm: 'settings.manage' },
-  // Уведомления рядом с настройками: это тоже настройка сервера.
-  { to: '/notifications', icon: Bell, key: 'nav.notifications', perm: 'settings.manage' },
-  // Голосовое общение — там же: это второй режим того же бота, и искать
-  // его в другом разделе было бы странно.
-  { to: '/telegram-bot', icon: Bot, key: 'nav.telegramBot', perm: 'settings.manage' },
-  { to: '/server', icon: Server, key: 'nav.server', perm: 'settings.manage' },
-  { to: '/settings', icon: Settings, key: 'nav.settings', perm: 'settings.manage' },
-  // Пользователи — последним: раздел меняют редко, и он про доступ,
-  // а не про повседневную работу с камерами.
-  { to: '/users', icon: UserCog, key: 'nav.users', perm: 'users.manage' },
+  // Единый раздел настроек сервера (время/сеть, архив, модели камер, детекция,
+  // уведомления, голосовой бот, пользователи, AI-модели, обновления, перенос).
+  { to: '/server', icon: Server, key: 'nav.server', perm: 'settings.manage|detection.manage|users.manage' },
 ]
 
 export default function Layout({ children }: { children: React.ReactNode }) {
@@ -80,7 +70,9 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   // Меню строится по правам: раздел, которого нет в правах, не показываем.
   // Это удобство, а не защита — сервер проверяет права сам и вернёт 403,
   // даже если адрес страницы ввести руками.
-  const visibleNav = navItems.filter((item) => !item.perm || can(item.perm))
+  const visibleNav = navItems.filter(
+    (item) => !item.perm || item.perm.split('|').some((p) => can(p.trim())),
+  )
 
   const handleLogout = () => {
     logout()

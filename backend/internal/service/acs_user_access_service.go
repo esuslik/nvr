@@ -81,7 +81,7 @@ func (s *ACSUserAccessService) Access(
 	if user == nil {
 		return ControllerAccess{IDs: map[uuid.UUID]struct{}{}}, nil
 	}
-	if user.Role == domain.RoleAdmin {
+	if user.IsAdmin() {
 		return ControllerAccess{All: true}, nil
 	}
 

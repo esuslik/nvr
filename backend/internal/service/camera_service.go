@@ -794,6 +794,14 @@ func (s *CameraService) Create(ctx context.Context, req domain.CreateCameraReque
 		cam.Settings[domain.CameraTimezoneKey] = tz
 		cam.Timezone = tz
 	}
+	if pg := strings.TrimSpace(req.PrimaryGroupID); pg != "" {
+		if cam.Settings == nil {
+			cam.Settings = make(map[string]any)
+		}
+		cam.Settings[domain.CameraPrimaryGroupKey] = pg
+		cam.PrimaryGroupID = pg
+	}
+	applyCatalogSettingsOnCreate(cam, req)
 
 	if err := s.repo.Create(ctx, cam); err != nil {
 		return nil, err
@@ -1182,6 +1190,24 @@ func (s *CameraService) Update(ctx context.Context, id uuid.UUID, req domain.Upd
 			cam.Timezone = tz
 		}
 	}
+	// Основная группа влияет только на выбор списка камер по умолчанию в карточке;
+	// потоки go2rtc при этом не перерегистрируются.
+	if req.PrimaryGroupID != nil {
+		pg := strings.TrimSpace(*req.PrimaryGroupID)
+		if pg == "" {
+			if cam.Settings != nil {
+				delete(cam.Settings, domain.CameraPrimaryGroupKey)
+			}
+			cam.PrimaryGroupID = ""
+		} else {
+			if cam.Settings == nil {
+				cam.Settings = make(map[string]any)
+			}
+			cam.Settings[domain.CameraPrimaryGroupKey] = pg
+			cam.PrimaryGroupID = pg
+		}
+	}
+	applyCatalogSettingsOnUpdate(cam, req)
 
 	// Включение и выключение камеры. Сравниваем со текущим значением,
 	// чтобы понять, надо ли трогать потоки: одно только сохранение

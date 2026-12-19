@@ -1,17 +1,50 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useSearchParams } from 'react-router-dom'
 import { hostAPI, type HostStatus, type NetworkInterface, type TimeState } from '../api/host'
 import { useToast } from '../context/ToastContext'
+import { usePermissions } from '../context/PermissionsContext'
 import LanguageCard from '../components/LanguageCard'
 import UpdatesPanel from '../components/UpdatesPanel'
 import ConfigTransferPanel from '../components/ConfigTransferPanel'
 import ModelsPanel from '../components/ModelsPanel'
 import DiscoveryPanel from '../components/DiscoveryPanel'
+import SettingsPage from './SettingsPage'
+import CameraCatalogPage from './CameraCatalogPage'
+import DetectionPage from './DetectionPage'
+import NotificationsPage from './NotificationsPage'
+import TelegramBotPage from './TelegramBotPage'
+import UsersPage from './UsersPage'
 import {
   Clock, Network, Server, Loader2, Save, RefreshCw, CheckCircle2, XCircle,
   AlertTriangle, Wifi, Globe, Info, ShieldAlert, Timer, Download, ArrowLeftRight,
-  Boxes,
+  Boxes, HardDrive, BookOpen, Cpu, Bell, Bot, UserCog, type LucideIcon,
 } from 'lucide-react'
+
+type ServerTabKey =
+  | 'general'
+  | 'storage'
+  | 'camera-models'
+  | 'detection'
+  | 'notifications'
+  | 'telegram-bot'
+  | 'users'
+  | 'models'
+  | 'updates'
+  | 'transfer'
+
+const SERVER_TABS: Array<{ key: ServerTabKey; perm: string; labelKey: string; icon: LucideIcon }> = [
+  { key: 'general', perm: 'settings.manage', labelKey: 'serverPage.tabGeneral', icon: Clock },
+  { key: 'storage', perm: 'settings.manage', labelKey: 'serverPage.tabStorage', icon: HardDrive },
+  { key: 'camera-models', perm: 'settings.manage', labelKey: 'serverPage.tabCameraModels', icon: BookOpen },
+  { key: 'detection', perm: 'detection.manage', labelKey: 'serverPage.tabDetection', icon: Cpu },
+  { key: 'notifications', perm: 'settings.manage', labelKey: 'serverPage.tabNotifications', icon: Bell },
+  { key: 'telegram-bot', perm: 'settings.manage', labelKey: 'serverPage.tabTelegramBot', icon: Bot },
+  { key: 'users', perm: 'users.manage', labelKey: 'serverPage.tabUsers', icon: UserCog },
+  { key: 'models', perm: 'settings.manage', labelKey: 'serverPage.tabModels', icon: Boxes },
+  { key: 'updates', perm: 'settings.manage', labelKey: 'serverPage.tabUpdates', icon: Download },
+  { key: 'transfer', perm: 'settings.manage', labelKey: 'serverPage.tabTransfer', icon: ArrowLeftRight },
+]
 
 const cardStyle: React.CSSProperties = {
   background: 'var(--card-bg, #1a1d23)',
@@ -86,11 +119,27 @@ function SyncBadge({ time }: { time: TimeState }) {
 export default function ServerSettingsPage() {
   const { t } = useTranslation()
   const { success, error: toastError, info } = useToast()
+  const { can } = usePermissions()
+  const [searchParams, setSearchParams] = useSearchParams()
+
+  const canSettings = can('settings.manage')
+  const visibleTabs = useMemo(
+    () => SERVER_TABS.filter((item) => can(item.perm)),
+    [can],
+  )
 
   const [status, setStatus] = useState<HostStatus | null>(null)
-  const [loading, setLoading] = useState(true)
-  // Какая вкладка открыта: общие настройки, обновления или перенос.
-  const [tab, setTab] = useState<'general' | 'updates' | 'models' | 'transfer'>('general')
+  const [loading, setLoading] = useState(canSettings)
+  // Активную вкладку держим в query-параметре ?tab=, чтобы ссылки на
+  // подразделы открывали нужную вкладку; если нет прав — выбираем первую доступную.
+  const rawTab = searchParams.get('tab') as ServerTabKey | null
+  const tab: ServerTabKey =
+    rawTab && visibleTabs.some((item) => item.key === rawTab)
+      ? rawTab
+      : visibleTabs[0]?.key ?? 'general'
+  const setTab = (next: ServerTabKey) => {
+    setSearchParams(next === visibleTabs[0]?.key ? {} : { tab: next }, { replace: true })
+  }
   const [zones, setZones] = useState<string[]>([])
   const [savingTime, setSavingTime] = useState(false)
   const [savingNet, setSavingNet] = useState(false)
@@ -151,6 +200,10 @@ export default function ServerSettingsPage() {
   }, [])
 
   const load = useCallback(async () => {
+    if (!canSettings) {
+      setLoading(false)
+      return
+    }
     try {
       const res = await hostAPI.status()
       applyStatus(res.data)
@@ -159,13 +212,14 @@ export default function ServerSettingsPage() {
     } finally {
       setLoading(false)
     }
-  }, [toastError, applyStatus, t])
+  }, [canSettings, toastError, applyStatus, t])
 
   useEffect(() => {
     void load()
   }, [load])
 
   useEffect(() => {
+    if (!canSettings) return
     // Список поясов запрашиваем отдельно и только один раз: он длинный,
     // и перезапрашивать его при каждом обновлении состояния незачем.
     hostAPI
@@ -179,7 +233,7 @@ export default function ServerSettingsPage() {
       .catch(() => {
         /* Список не критичен: поле пояса останется текстовым. */
       })
-  }, [])
+  }, [canSettings])
 
   const parseList = (value: string) =>
     value
@@ -264,7 +318,7 @@ export default function ServerSettingsPage() {
     }
   }
 
-  if (loading) {
+  if (loading && tab === 'general') {
     return (
       <div style={{ display: 'flex', gap: 10, alignItems: 'center', padding: 40 }}>
         <Loader2 size={20} className="spin" />
@@ -274,57 +328,44 @@ export default function ServerSettingsPage() {
   }
 
   return (
-    <div style={{ maxWidth: 900 }}>
+    <div style={{ width: '100%' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 4 }}>
         <Server size={24} />
         <h1 style={{ margin: 0, fontSize: 22 }}>{t('serverPage.title')}</h1>
       </div>
-      <p style={{ ...hintStyle, marginBottom: 20 }}>{t('serverPage.intro')}</p>
+      <p style={{ ...hintStyle, marginBottom: 16 }}>{t('serverPage.intro')}</p>
 
-      {/* Переключатель языка стоит первым на странице намеренно:
-          человек, который не читает по-русски, до остальных настроек
-          просто не доберётся, если не поймёт, что здесь написано. */}
-      <LanguageCard />
-
-      {/* Разделы страницы. Обновления вынесены отдельной вкладкой: это
-          редкая и «тяжёлая» операция, и держать её рядом с полями, которые
-          правят каждый день, незачем. */}
-      <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-        <button
-          onClick={() => setTab('general')}
-          className={tab === 'general' ? 'btn btn-primary' : 'btn'}
-          style={{ display: 'flex', alignItems: 'center', gap: 6 }}
-        >
-          <Clock size={15} />
-          {t('serverPage.tabGeneral')}
-        </button>
-        <button
-          onClick={() => setTab('updates')}
-          className={tab === 'updates' ? 'btn btn-primary' : 'btn'}
-          style={{ display: 'flex', alignItems: 'center', gap: 6 }}
-        >
-          <Download size={15} />
-          {t('serverPage.tabUpdates')}
-        </button>
-        <button
-          onClick={() => setTab('models')}
-          className={tab === 'models' ? 'btn btn-primary' : 'btn'}
-          style={{ display: 'flex', alignItems: 'center', gap: 6 }}
-        >
-          <Boxes size={15} />
-          {t('serverPage.tabModels')}
-        </button>
-        <button
-          onClick={() => setTab('transfer')}
-          className={tab === 'transfer' ? 'btn btn-primary' : 'btn'}
-          style={{ display: 'flex', alignItems: 'center', gap: 6 }}
-        >
-          <ArrowLeftRight size={15} />
-          {t('serverPage.tabTransfer')}
-        </button>
+      {/* Общие разделы настроек сервера сведены в единые вкладки с учётом прав. */}
+      <div style={{ display: 'flex', gap: 8, marginBottom: 18, flexWrap: 'wrap' }}>
+        {visibleTabs.map((item) => {
+          const Icon = item.icon
+          return (
+            <button
+              key={item.key}
+              onClick={() => setTab(item.key)}
+              className={tab === item.key ? 'btn btn-primary btn-sm' : 'btn btn-outline btn-sm'}
+              style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+            >
+              <Icon size={15} />
+              {t(item.labelKey)}
+            </button>
+          )
+        })}
       </div>
 
-      {tab === 'updates' ? (
+      {tab === 'storage' ? (
+        <SettingsPage embedded />
+      ) : tab === 'camera-models' ? (
+        <CameraCatalogPage embedded />
+      ) : tab === 'detection' ? (
+        <DetectionPage />
+      ) : tab === 'notifications' ? (
+        <NotificationsPage />
+      ) : tab === 'telegram-bot' ? (
+        <TelegramBotPage />
+      ) : tab === 'users' ? (
+        <UsersPage />
+      ) : tab === 'updates' ? (
         <UpdatesPanel />
       ) : tab === 'models' ? (
         <ModelsPanel />
@@ -332,6 +373,8 @@ export default function ServerSettingsPage() {
         <ConfigTransferPanel />
       ) : (
         <>
+          {/* Переключатель языка стоит первым в общих настройках. */}
+          <LanguageCard />
       {!available && (
         <div style={warningStyle}>
           <ShieldAlert size={20} style={{ flexShrink: 0, marginTop: 1 }} />

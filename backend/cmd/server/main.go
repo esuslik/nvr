@@ -663,8 +663,11 @@ func main() {
 	).WithACS(monitor.NewACSRepoSource(acsRepo)).WithLive(liveHub)
 	go systemMonitor.Start(context.Background())
 
-	// Превью камер: одиночный кадр по HTTP вместо видеопотока.
-	previewSvc := service.NewCameraPreviewService(cameraRepo)
+	// Превью камер: раз в минуту сохраняет кадры на диск и отдаёт их мгновенно.
+	previewSvc := service.NewCameraPreviewService(cameraRepo).
+		WithGo2rtcAPI(cfg.Go2rtcAPI).
+		WithStorageDir("/var/lib/nvr/previews")
+	go previewSvc.Start(context.Background())
 
 	// Приём логов с камер по syslog.
 	//

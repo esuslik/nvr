@@ -40,6 +40,10 @@ func (f *fakeAccessRepo) SaveGroup(context.Context, *uuid.UUID, string, string, 
 
 func (f *fakeAccessRepo) DeleteGroup(context.Context, uuid.UUID) error { return nil }
 
+func (f *fakeAccessRepo) SetCameraGroups(context.Context, uuid.UUID, []uuid.UUID) error {
+	return nil
+}
+
 func testUser(role string) *domain.User {
 	return &domain.User{ID: uuid.New(), Username: "test", Role: role}
 }
@@ -205,5 +209,29 @@ func TestFilterCameraIDs(t *testing.T) {
 	}
 	if len(kept) != 2 {
 		t.Fatalf("ожидали 2 камеры, получили %d", len(kept))
+	}
+}
+
+func TestSetCameraGroupsForgetsCache(t *testing.T) {
+	ctx := context.Background()
+	repo := &fakeAccessRepo{ids: []uuid.UUID{uuid.New()}}
+	svc := NewCameraAccessService(repo)
+	user := testUser(domain.RoleViewer)
+
+	if _, err := svc.Access(ctx, user); err != nil {
+		t.Fatalf("Access failed: %v", err)
+	}
+	if repo.calls != 1 {
+		t.Fatalf("repo.calls = %d, want 1", repo.calls)
+	}
+
+	if err := svc.SetCameraGroups(ctx, uuid.New(), []uuid.UUID{uuid.New()}); err != nil {
+		t.Fatalf("SetCameraGroups failed: %v", err)
+	}
+	if _, err := svc.Access(ctx, user); err != nil {
+		t.Fatalf("Access after SetCameraGroups failed: %v", err)
+	}
+	if repo.calls != 2 {
+		t.Fatalf("expected cache invalidation on SetCameraGroups, repo.calls = %d, want 2", repo.calls)
 	}
 }

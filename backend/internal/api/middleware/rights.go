@@ -37,8 +37,10 @@ type Rule struct {
 // он окажется открытым всем авторизованным, потому что проверка прав
 // дополняет вход, а не заменяет его.
 var routeRules = []Rule{
-	// Пользователи и права: только для того, у кого есть это право.
+	// Пользователи, роли, группы и права: только для того, у кого есть это право.
 	{Prefix: "/api/v1/users", Perm: domain.PermUsersManage},
+	{Prefix: "/api/v1/roles", Perm: domain.PermUsersManage},
+	{Prefix: "/api/v1/user-groups", Perm: domain.PermUsersManage},
 	// Выдача прав на объекты (камеры, группы камер) — то же право, что и на
 	// карточку пользователя.
 	//
@@ -46,7 +48,16 @@ var routeRules = []Rule{
 	// парка, иначе администратор не смог бы выдать чужие, а список камер в
 	// разделе «Камеры» фильтруется по доступу.
 	{Prefix: "/api/v1/access", Perm: domain.PermUsersManage},
-	{Prefix: "/api/v1/camera-groups", Perm: domain.PermUsersManage},
+	// Справочник производителей и моделей камер (чтение — при просмотре/добавлении камер,
+	// изменение — только тем, кто управляет камерами).
+	{Prefix: "/api/v1/camera-catalog", Method: http.MethodGet, Perm: domain.PermCamerasView + "|" + domain.PermCamerasManage},
+	{Prefix: "/api/v1/camera-catalog", Perm: domain.PermCamerasManage},
+	// Группы камер используются и для раздачи прав, и в разделе «Камеры».
+	// Чтение списка открыто всем с просмотром камер (состав фильтруется в
+	// обработчике по доступным камерам), а изменение доступно и управляющим
+	// камерами, и администраторам пользователей.
+	{Prefix: "/api/v1/camera-groups", Method: http.MethodGet, Perm: domain.PermCamerasView + "|" + domain.PermUsersManage},
+	{Prefix: "/api/v1/camera-groups", Perm: domain.PermCamerasManage + "|" + domain.PermUsersManage},
 	// Свой профиль и свои права нужны любому вошедшему — по ним интерфейс
 	// строит меню.
 	{Prefix: "/api/v1/auth/me", Perm: ""},
@@ -189,6 +200,20 @@ func permissionFor(method, path string) string {
 	return ""
 }
 
+// hasAnyPermission проверяет правило, где альтернативные права разделены «|».
+// Например, «cameras.view|users.manage» пропустит пользователя с любым из них.
+func hasAnyPermission(user *domain.User, spec string) bool {
+	if spec == "" {
+		return true
+	}
+	for _, perm := range strings.Split(spec, "|") {
+		if perm != "" && user.HasPermission(perm) {
+			return true
+		}
+	}
+	return false
+}
+
 type ctxKey int
 
 const (
@@ -286,7 +311,7 @@ func RequirePermission(users *service.UserService) func(http.Handler) http.Handl
 			}
 
 			perm := permissionFor(r.Method, r.URL.Path)
-			if perm != "" && !user.HasPermission(perm) {
+			if perm != "" && !hasAnyPermission(user, perm) {
 				writeJSON(w, http.StatusForbidden, "недостаточно прав: "+perm)
 				return
 			}

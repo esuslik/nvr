@@ -5,6 +5,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/nvr/backend/internal/api/middleware"
 	"github.com/nvr/backend/internal/domain"
 	"github.com/nvr/backend/internal/service"
 )
@@ -317,6 +318,10 @@ func (h *AccessHandler) Preview(w http.ResponseWriter, r *http.Request) {
 }
 
 // ListGroups — GET /api/v1/camera-groups
+//
+// Пользователь с правом users.manage видит полный состав групп (как в каталоге
+// выдачи доступа); всем остальным camera_ids фильтруются по доступным камерам,
+// чтобы идентификаторы чужих камер не утекали через список групп.
 func (h *AccessHandler) ListGroups(w http.ResponseWriter, r *http.Request) {
 	groups, err := h.access.ListGroups(r.Context())
 	if err != nil {
@@ -326,6 +331,34 @@ func (h *AccessHandler) ListGroups(w http.ResponseWriter, r *http.Request) {
 	if groups == nil {
 		groups = []domain.CameraGroup{}
 	}
+
+	user := middleware.UserFromContext(r.Context())
+	if user == nil || !user.HasPermission(domain.PermUsersManage) {
+		if h.access == nil {
+			writeJSON(w, http.StatusOK, []domain.CameraGroup{})
+			return
+		}
+		camAccess, err := h.access.Access(r.Context(), user)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось проверить доступ к камерам"})
+			return
+		}
+		if !camAccess.All {
+			filtered := make([]domain.CameraGroup, len(groups))
+			for i, g := range groups {
+				visibleIDs := make([]uuid.UUID, 0, len(g.CameraIDs))
+				for _, cid := range g.CameraIDs {
+					if camAccess.Allows(cid) {
+						visibleIDs = append(visibleIDs, cid)
+					}
+				}
+				g.CameraIDs = visibleIDs
+				filtered[i] = g
+			}
+			groups = filtered
+		}
+	}
+
 	writeJSON(w, http.StatusOK, groups)
 }
 
@@ -357,10 +390,74 @@ func (h *AccessHandler) SaveGroup(w http.ResponseWriter, r *http.Request) {
 		id = &parsed
 	}
 
-	group, err := h.access.SaveGroup(r.Context(), id, req.Name, req.Note, req.CameraIDs)
+	cameraIDs := req.CameraIDs
+	if cameraIDs == nil {
+		cameraIDs = []uuid.UUID{}
+	}
+
+	// Оператор с cameras.manage, но без users.manage и без полного доступа,
+	// может добавлять в группу только доступные ему камеры; при редактировании
+	// существующей группы чужие (невидимые ему) камеры сохраняются в составе,
+	// иначе его правка незаметно лишила бы других пользователей доступа.
+	user := middleware.UserFromContext(r.Context())
+	if user == nil || !user.HasPermission(domain.PermUsersManage) {
+		camAccess, err := h.access.Access(r.Context(), user)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось проверить доступ к камерам"})
+			return
+		}
+		if !camAccess.All {
+			for _, cid := range cameraIDs {
+				if !camAccess.Allows(cid) {
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": "нет доступа к одной из выбранных камер"})
+					return
+				}
+			}
+			if id != nil {
+				existing, err := h.access.ListGroups(r.Context())
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось прочитать группы"})
+					return
+				}
+				found := false
+				for _, g := range existing {
+					if g.ID != *id {
+						continue
+					}
+					found = true
+					for _, oldID := range g.CameraIDs {
+						if !camAccess.Allows(oldID) {
+							cameraIDs = append(cameraIDs, oldID)
+						}
+					}
+					break
+				}
+				if !found {
+					writeJSON(w, http.StatusNotFound, map[string]string{"error": "группа не найдена"})
+					return
+				}
+			}
+		}
+	}
+
+	group, err := h.access.SaveGroup(r.Context(), id, req.Name, req.Note, cameraIDs)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось сохранить группу"})
 		return
+	}
+
+	// Снаружи отдаём только доступные вызывающему камеры, чтобы ответ совпадал с ListGroups.
+	if user == nil || !user.HasPermission(domain.PermUsersManage) {
+		camAccess, err := h.access.Access(r.Context(), user)
+		if err == nil && !camAccess.All {
+			visibleIDs := make([]uuid.UUID, 0, len(group.CameraIDs))
+			for _, cid := range group.CameraIDs {
+				if camAccess.Allows(cid) {
+					visibleIDs = append(visibleIDs, cid)
+				}
+			}
+			group.CameraIDs = visibleIDs
+		}
 	}
 
 	status := http.StatusOK
@@ -377,9 +474,90 @@ func (h *AccessHandler) DeleteGroup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
 		return
 	}
+
+	user := middleware.UserFromContext(r.Context())
+	if user == nil || !user.HasPermission(domain.PermUsersManage) {
+		camAccess, err := h.access.Access(r.Context(), user)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось проверить доступ к камерам"})
+			return
+		}
+		if !camAccess.All {
+			groups, err := h.access.ListGroups(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось прочитать группы"})
+				return
+			}
+			for _, g := range groups {
+				if g.ID != id {
+					continue
+				}
+				for _, cid := range g.CameraIDs {
+					if !camAccess.Allows(cid) {
+						writeJSON(w, http.StatusForbidden, map[string]string{"error": "в группе есть камеры, к которым у вас нет доступа"})
+						return
+					}
+				}
+				break
+			}
+		}
+	}
+
 	if err := h.access.DeleteGroup(r.Context(), id); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось удалить группу"})
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type cameraGroupsAssignRequest struct {
+	GroupIDs []uuid.UUID `json:"group_ids"`
+}
+
+// SetCameraGroups — PUT /api/v1/cameras/{id}/groups
+//
+// Назначает список групп одной камере из её карточки или при создании,
+// не затрагивая остальные камеры этих групп. После записи кеш доступа
+// сбрасывается целиком.
+func (h *AccessHandler) SetCameraGroups(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+
+	user := middleware.UserFromContext(r.Context())
+	if user == nil || !user.HasPermission(domain.PermUsersManage) {
+		if h.access == nil || !h.access.Allows(r.Context(), user, id) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "камера не найдена"})
+			return
+		}
+	}
+
+	if h.cameras != nil {
+		if _, err := h.cameras.Get(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "камера не найдена"})
+			return
+		}
+	}
+
+	var req cameraGroupsAssignRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	groupIDs := req.GroupIDs
+	if groupIDs == nil {
+		groupIDs = []uuid.UUID{}
+	}
+	if err := h.access.SetCameraGroups(r.Context(), id, groupIDs); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось обновить группы камеры"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"camera_id": id,
+		"group_ids": groupIDs,
+	})
 }

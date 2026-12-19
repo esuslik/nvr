@@ -104,6 +104,13 @@ export function zoneOffsetSecondsAt(ms: number, timeZone?: string): number | nul
   return Math.round((asUtc - Math.floor(ms / 1000) * 1000) / 1000)
 }
 
+/** Сдвигает дату YYYY-MM-DD на указанное число календарных суток (в UTC, без скачков DST браузера). */
+export function shiftDateIso(dateStr: string, deltaDays: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number)
+  const dt = new Date(Date.UTC(y || 1970, (m || 1) - 1, (d || 1) + deltaDays))
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`
+}
+
 /** Текущая дата YYYY-MM-DD в поясе камеры/сервера. */
 export function todayIsoInZone(timeZone?: string, offsetSec?: number, nowMs = Date.now()): string {
   if (timeZone && timeZone !== 'Local') {

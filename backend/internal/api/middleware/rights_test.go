@@ -24,8 +24,13 @@ func TestPermissionFor(t *testing.T) {
 		{http.MethodGet, "/api/v1/cameras/abc-123", domain.PermCamerasView},
 		{http.MethodGet, "/api/v1/cameras/abc-123/stream", domain.PermCamerasView},
 		{http.MethodPost, "/api/v1/cameras", domain.PermCamerasManage},
+		{http.MethodPut, "/api/v1/cameras/abc-123/groups", domain.PermCamerasManage},
 		{http.MethodDelete, "/api/v1/cameras/abc-123", domain.PermCamerasManage},
 		{http.MethodPost, "/api/v1/cameras/abc-123/restart", domain.PermCamerasManage},
+		{http.MethodGet, "/api/v1/camera-groups", domain.PermCamerasView + "|" + domain.PermUsersManage},
+		{http.MethodPost, "/api/v1/camera-groups", domain.PermCamerasManage + "|" + domain.PermUsersManage},
+		{http.MethodPut, "/api/v1/camera-groups/grp-1", domain.PermCamerasManage + "|" + domain.PermUsersManage},
+		{http.MethodDelete, "/api/v1/camera-groups/grp-1", domain.PermCamerasManage + "|" + domain.PermUsersManage},
 
 		// Частные действия внутри камеры.
 		{http.MethodPost, "/api/v1/cameras/abc-123/ptz/move", domain.PermPTZControl},
@@ -119,6 +124,27 @@ func TestRolePresets(t *testing.T) {
 	broken := &domain.User{Role: domain.RoleOperator, Permissions: map[string]any{domain.PermACSOpen: "true"}}
 	if broken.HasPermission(domain.PermACSOpen) {
 		t.Error("строковое значение права не должно считаться разрешением")
+	}
+}
+
+func TestHasAnyPermission(t *testing.T) {
+	viewer := &domain.User{Role: domain.RoleViewer, Permissions: preset(domain.RoleViewer)}
+	specRead := domain.PermCamerasView + "|" + domain.PermUsersManage
+	specWrite := domain.PermCamerasManage + "|" + domain.PermUsersManage
+
+	if !hasAnyPermission(viewer, specRead) {
+		t.Fatalf("наблюдатель должен проходить %q через cameras.view", specRead)
+	}
+	if hasAnyPermission(viewer, specWrite) {
+		t.Fatalf("наблюдатель не должен проходить %q", specWrite)
+	}
+
+	userMgr := &domain.User{
+		Role:        domain.RoleViewer,
+		Permissions: map[string]any{domain.PermUsersManage: true},
+	}
+	if !hasAnyPermission(userMgr, specWrite) {
+		t.Fatalf("администратор пользователей должен проходить %q", specWrite)
 	}
 }
 

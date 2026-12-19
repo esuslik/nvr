@@ -90,22 +90,31 @@ func (h *UserHandler) List(w http.ResponseWriter, r *http.Request) {
 
 // Schema — GET /api/v1/users/schema
 //
-// Справочник для интерфейса: какие роли есть, какие права им соответствуют
-// по заготовке и полный список прав. Отдаём с сервера, чтобы список прав в
-// базе и галочки в интерфейсе не разошлись: клиент переводит названия по
-// ключам, но не придумывает сами ключи.
+// Справочник для интерфейса: роли из базы данных (включая пользовательские),
+// их права и полный список известных ключей прав.
 func (h *UserHandler) Schema(w http.ResponseWriter, r *http.Request) {
-	presets := make(map[string][]string, len(domain.RolePresets))
-	for role, perms := range domain.RolePresets {
-		if perms == nil {
-			perms = []string{}
+	roleList, err := h.svc.ListRoles(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось прочитать роли"})
+		return
+	}
+	roles := make([]string, 0, len(roleList))
+	presets := make(map[string][]string, len(roleList))
+	for _, rd := range roleList {
+		roles = append(roles, rd.Slug)
+		perms := make([]string, 0, len(rd.Permissions))
+		for _, p := range domain.AllPermissions {
+			if rd.Permissions[p] {
+				perms = append(perms, p)
+			}
 		}
-		presets[role] = perms
+		presets[rd.Slug] = perms
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"roles":       domain.Roles,
-		"presets":     presets,
-		"permissions": domain.AllPermissions,
+		"roles":        roles,
+		"presets":      presets,
+		"permissions":  domain.AllPermissions,
+		"role_details": roleList,
 	})
 }
 

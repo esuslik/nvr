@@ -1,15 +1,23 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { X } from 'lucide-react'
 import QRCode from 'react-qr-code'
 import {
   usersAPI,
   type APIKey,
+  type PermissionsMode,
+  type RoleDefinition,
   type UserAccount,
+  type UserGroup,
   type UsersSchema,
 } from '../api/client'
+import PermissionCardsGrid from '../components/PermissionCardsGrid'
+import { RolesTab, UserGroupsTab } from '../components/UserGroupsAndRolesTabs'
 import UserAccessEditor from '../components/UserAccessEditor'
 import { usePermissions } from '../context/PermissionsContext'
 import { useToast } from '../context/ToastContext'
+
+type UsersTabKey = 'users' | 'groups' | 'roles'
 
 /** Состояние формы: null — форма закрыта, иначе создание или правка. */
 interface FormState {
@@ -18,7 +26,9 @@ interface FormState {
   username: string
   password: string
   role: string
+  permissionsMode: PermissionsMode
   permissions: Record<string, boolean>
+  groupIds: string[]
   /** Куда можно входить: веб-интерфейс и приложение — независимо. */
   webAccess: boolean
   appAccess: boolean
@@ -39,7 +49,9 @@ const emptyForm: FormState = {
   username: '',
   password: '',
   role: 'viewer',
+  permissionsMode: 'individual',
   permissions: {},
+  groupIds: [],
   // Оба доступа включены по умолчанию: новая учётная запись без доступа
   // только запутала бы — непонятно, что именно забыли выдать.
   webAccess: true,
@@ -84,7 +96,10 @@ export default function UsersPage() {
   const toast = useToast()
   const { refresh: refreshMyPermissions } = usePermissions()
 
+  const [activeTab, setActiveTab] = useState<UsersTabKey>('users')
   const [users, setUsers] = useState<UserAccount[]>([])
+  const [userGroups, setUserGroups] = useState<UserGroup[]>([])
+  const [roles, setRoles] = useState<RoleDefinition[]>([])
   const [schema, setSchema] = useState<UsersSchema | null>(null)
   const [loading, setLoading] = useState(true)
   const [form, setForm] = useState<FormState | null>(null)
@@ -119,15 +134,27 @@ export default function UsersPage() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [list, sch] = await Promise.all([usersAPI.list(), usersAPI.schema()])
+      const [list, sch, grps, rls] = await Promise.all([
+        usersAPI.list(),
+        usersAPI.schema(),
+        usersAPI.listGroups(),
+        usersAPI.listRoles(),
+      ])
       setUsers(list.data)
       setSchema(sch.data)
+      setUserGroups(grps.data)
+      setRoles(rls.data)
     } catch (err: any) {
       toast.error(err.response?.data?.error || t('usersPage.loadFailed'))
     } finally {
       setLoading(false)
     }
   }, [t, toast])
+
+  const reloadAll = useCallback(async () => {
+    await load()
+    await refreshMyPermissions()
+  }, [load, refreshMyPermissions])
 
   useEffect(() => {
     void load()
@@ -259,7 +286,7 @@ export default function UsersPage() {
   const openCreate = () => {
     // У нового пользователя роль — наблюдатель: минимальные права по
     // умолчанию безопаснее, расширить успеется.
-    setForm({ ...emptyForm, permissions: presetToMap('viewer') })
+    setForm({ ...emptyForm, permissions: presetToMap('viewer'), groupIds: [] })
   }
 
   const openEdit = (user: UserAccount) => {
@@ -268,7 +295,9 @@ export default function UsersPage() {
       username: user.username,
       password: '',
       role: user.role,
+      permissionsMode: user.permissions_mode === 'group' ? 'group' : 'individual',
       permissions: { ...(user.permissions ?? {}) },
+      groupIds: [...(user.group_ids ?? [])],
       // Старые учётные записи могли не иметь этих полей — считаем доступ
       // открытым везде, как было до разделения.
       webAccess: user.web_access !== false,
@@ -277,6 +306,59 @@ export default function UsersPage() {
       sipNumberOriginal: user.sip_number ?? '',
     })
   }
+
+  const roleMap = useMemo(() => {
+    const m = new Map<string, RoleDefinition>()
+    for (const r of roles) m.set(r.slug, r)
+    return m
+  }, [roles])
+
+  const groupMap = useMemo(() => {
+    const m = new Map<string, UserGroup>()
+    for (const g of userGroups) m.set(g.id, g)
+    return m
+  }, [userGroups])
+
+  const roleLabel = useCallback(
+    (slug: string) => {
+      const def = roleMap.get(slug)
+      if (def && !def.is_system) return def.name
+      if (def?.name && def.is_system && !['admin', 'dispatcher', 'operator', 'viewer'].includes(slug)) {
+        return def.name
+      }
+      return t(`usersPage.roles.${slug}`, def?.name || slug)
+    },
+    [roleMap, t],
+  )
+
+  const toggleFormGroup = (groupId: string) => {
+    if (!form) return
+    setForm({
+      ...form,
+      groupIds: form.groupIds.includes(groupId)
+        ? form.groupIds.filter((id) => id !== groupId)
+        : [...form.groupIds, groupId],
+    })
+  }
+
+  // Предпросмотр прав, которые пользователь получит от выбранных групп в режиме наследования.
+  const inheritedPreview = useMemo(() => {
+    if (!form) return { isAdmin: false, permissions: {} as Record<string, boolean> }
+    let isAdmin = false
+    const permissions: Record<string, boolean> = {}
+    for (const gid of form.groupIds) {
+      const g = groupMap.get(gid)
+      if (!g) continue
+      if (g.has_admin_role) {
+        isAdmin = true
+        break
+      }
+      for (const p of g.effective_permissions ?? []) {
+        permissions[p] = true
+      }
+    }
+    return { isAdmin, permissions }
+  }, [form, groupMap])
 
   /** Заготовка роли: набор галочек, который подставляется при выборе роли. */
   function presetToMap(role: string): Record<string, boolean> {
@@ -322,7 +404,9 @@ export default function UsersPage() {
           // поэтому отправляем его только при заполнении.
           ...(form.password ? { password: form.password } : {}),
           role: form.role,
+          permissions_mode: form.permissionsMode,
           permissions: form.permissions,
+          group_ids: form.groupIds,
           web_access: form.webAccess,
           app_access: form.appAccess,
         })
@@ -342,7 +426,9 @@ export default function UsersPage() {
           username: form.username,
           password: form.password,
           role: form.role,
+          permissions_mode: form.permissionsMode,
           permissions: form.permissions,
+          group_ids: form.groupIds,
           web_access: form.webAccess,
           app_access: form.appAccess,
         })
@@ -432,22 +518,74 @@ export default function UsersPage() {
   }
 
   const enabledCount = (user: UserAccount) =>
-    Object.values(user.permissions ?? {}).filter(Boolean).length
+    Object.values(user.effective_permissions ?? user.permissions ?? {}).filter(Boolean).length
+
+  const userIsEffectiveAdmin = (user: UserAccount) => {
+    if (user.permissions_mode === 'group') {
+      return (user.group_ids ?? []).some((gid) => groupMap.get(gid)?.has_admin_role)
+    }
+    return user.role === 'admin'
+  }
 
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 12 }}>
         <h1 style={{ flex: 1, fontSize: 22, margin: 0 }}>{t('usersPage.title')}</h1>
-        <button className="btn btn-primary" onClick={openCreate}>
-          {t('usersPage.add')}
-        </button>
+        {activeTab === 'users' && (
+          <button className="btn btn-primary" onClick={openCreate}>
+            {t('usersPage.add')}
+          </button>
+        )}
       </div>
 
-      <p style={{ color: 'var(--text-muted, #888)', maxWidth: 760 }}>
+      <p style={{ color: 'var(--text-muted, #888)', marginBottom: 14 }}>
         {t('usersPage.hint')}
       </p>
 
-      <div className="card" style={{ marginTop: 16, overflowX: 'auto' }}>
+      <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          className={`btn btn-sm ${activeTab === 'users' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setActiveTab('users')}
+        >
+          {t('usersPage.tabUsers')} ({users.length})
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${activeTab === 'groups' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setActiveTab('groups')}
+        >
+          {t('usersPage.tabGroups')} ({userGroups.length})
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${activeTab === 'roles' ? 'btn-primary' : 'btn-outline'}`}
+          onClick={() => setActiveTab('roles')}
+        >
+          {t('usersPage.tabRoles')} ({roles.length})
+        </button>
+      </div>
+
+      {activeTab === 'groups' && (
+        <UserGroupsTab
+          groups={userGroups}
+          roles={roles}
+          users={users}
+          roleLabel={roleLabel}
+          onChanged={reloadAll}
+        />
+      )}
+
+      {activeTab === 'roles' && (
+        <RolesTab
+          roles={roles}
+          sections={groups}
+          onChanged={reloadAll}
+        />
+      )}
+
+      {activeTab === 'users' && (
+      <div className="card" style={{ overflowX: 'auto' }}>
         {loading ? (
           <div style={{ padding: 24, textAlign: 'center' }}>
             <span className="spinner" />
@@ -528,7 +666,50 @@ export default function UsersPage() {
                     )}
                   </td>
                   <td style={{ padding: '10px 12px' }}>
-                    <span className="badge">{t(`usersPage.roles.${user.role}`)}</span>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+                      <span className="badge">{roleLabel(user.role)}</span>
+                      <span
+                        className="badge"
+                        style={{
+                          fontSize: 10,
+                          background:
+                            user.permissions_mode === 'group'
+                              ? 'rgba(91, 127, 255, 0.16)'
+                              : 'rgba(255,255,255,0.06)',
+                          color:
+                            user.permissions_mode === 'group'
+                              ? 'var(--accent)'
+                              : 'var(--text-secondary)',
+                        }}
+                      >
+                        {user.permissions_mode === 'group'
+                          ? t('usersPage.modeGroupShort')
+                          : t('usersPage.modeIndividualShort')}
+                      </span>
+                    </div>
+                    {(user.group_ids ?? []).length > 0 && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+                        {(user.group_ids ?? []).map((gid) => {
+                          const g = groupMap.get(gid)
+                          if (!g) return null
+                          return (
+                            <span
+                              key={gid}
+                              style={{
+                                fontSize: 11,
+                                padding: '1px 6px',
+                                borderRadius: 4,
+                                border: '1px solid var(--border)',
+                                background: 'var(--bg-secondary)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              {g.name}
+                            </span>
+                          )
+                        })}
+                      </div>
+                    )}
                     {/* Где этой учётной записи разрешено работать. Показываем
                         только когда доступ ограничен: у обычной учётной
                         записи обе подписи были бы шумом. */}
@@ -544,7 +725,7 @@ export default function UsersPage() {
                     )}
                   </td>
                   <td style={{ padding: '10px 12px', color: 'var(--text-muted, #888)' }}>
-                    {user.role === 'admin'
+                    {userIsEffectiveAdmin(user)
                       ? t('usersPage.allPermissions')
                       : t('usersPage.permissionCount', { count: enabledCount(user) })}
                   </td>
@@ -597,266 +778,417 @@ export default function UsersPage() {
           </table>
         )}
       </div>
+      )}
 
       {form && (
         <div className="modal-overlay" onClick={() => setForm(null)}>
           <div
             className="modal"
             onClick={(e) => e.stopPropagation()}
-            style={{ maxWidth: 720, width: '100%', maxHeight: '90vh', overflowY: 'auto' }}
+            style={{
+              maxWidth: 740,
+              width: '100%',
+              maxHeight: '90vh',
+              display: 'flex',
+              flexDirection: 'column',
+              padding: 24,
+            }}
           >
-            <h2 style={{ marginTop: 0 }}>
-              {form.id ? t('usersPage.editTitle') : t('usersPage.createTitle')}
-            </h2>
-
-            <div className="grid grid-2">
-              <label>
-                <div style={{ marginBottom: 6 }}>{t('usersPage.login')}</div>
-                <input
-                  className="input"
-                  value={form.username}
-                  onChange={(e) => setForm({ ...form, username: e.target.value })}
-                  placeholder="dispatcher"
-                  autoComplete="off"
-                />
-              </label>
-              <label>
-                <div style={{ marginBottom: 6 }}>
-                  {form.id ? t('usersPage.passwordKeep') : t('usersPage.password')}
-                </div>
-                <input
-                  className="input"
-                  type="password"
-                  value={form.password}
-                  onChange={(e) => setForm({ ...form, password: e.target.value })}
-                  autoComplete="new-password"
-                />
-              </label>
-            </div>
-
-            <label style={{ display: 'block', marginTop: 12 }}>
-              <div style={{ marginBottom: 6 }}>{t('usersPage.role')}</div>
-              <select
-                className="input"
-                value={form.role}
-                onChange={(e) => changeRole(e.target.value)}
+            <div className="modal-header" style={{ marginBottom: 16, paddingBottom: 12, flexShrink: 0 }}>
+              <h2 style={{ fontSize: 18 }}>
+                {form.id ? t('usersPage.editTitle') : t('usersPage.createTitle')}
+              </h2>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setForm(null)}
+                aria-label={t('usersPage.cancel')}
               >
-                {(schema?.roles ?? []).map((role) => (
-                  <option key={role} value={role}>
-                    {t(`usersPage.roles.${role}`)}
-                  </option>
-                ))}
-              </select>
-            </label>
-
-            {/* Номер SIP меняется отдельным запросом и только при правке:
-                новому человеку он выдаётся сам, а смена ломает уже
-                настроенный телефон. */}
-            {form.id && (
-              <label style={{ display: 'block', marginTop: 12 }}>
-                <div style={{ marginBottom: 6 }}>{t('usersPage.sipNumber')}</div>
-                <input
-                  className="input"
-                  value={form.sipNumber}
-                  onChange={(e) => setForm({ ...form, sipNumber: e.target.value })}
-                  placeholder="301"
-                  inputMode="numeric"
-                  style={{ maxWidth: 160 }}
-                />
-                <div style={{ color: 'var(--text-muted, #888)', fontSize: 12, marginTop: 4 }}>
-                  {t('usersPage.sipNumberHint')}
-                </div>
-              </label>
-            )}
-
-            {/* Куда учётной записи можно входить. Две независимые галочки:
-                бывает и «только веб» (дежурный за компьютером), и «только
-                приложение» (сотрудник с телефоном). */}
-            <div style={{ marginTop: 16 }}>
-              <div style={{ marginBottom: 8, fontWeight: 600 }}>{t('usersPage.clients')}</div>
-              <div className="grid grid-2">
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={form.webAccess}
-                    onChange={(e) => setForm({ ...form, webAccess: e.target.checked })}
-                  />
-                  <span>{t('usersPage.clientWeb')}</span>
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={form.appAccess}
-                    onChange={(e) => setForm({ ...form, appAccess: e.target.checked })}
-                  />
-                  <span>{t('usersPage.clientApp')}</span>
-                </label>
-              </div>
-              {/* Оба снятых флажка сервер отклонит — предупреждаем заранее,
-                  чтобы это не выглядело как ошибка сохранения. */}
-              {!form.webAccess && !form.appAccess && (
-                <p style={{ color: 'var(--danger)', fontSize: 13, margin: '8px 0 0' }}>
-                  {t('usersPage.clientNone')}
-                </p>
-              )}
+                <X size={18} />
+              </button>
             </div>
 
-            <div style={{ marginTop: 16, opacity: form.role === 'admin' ? 0.5 : 1 }}>
-              <div style={{ marginBottom: 8, fontWeight: 600 }}>
-                {t('usersPage.permissions')}
+            <div className="modal-body" style={{ overflowY: 'auto', flex: 1, minHeight: 0, paddingRight: 4 }}>
+              <div className="grid grid-2" style={{ gap: 12 }}>
+                <label style={{ margin: 0 }}>
+                  <div style={{ marginBottom: 6 }}>{t('usersPage.login')}</div>
+                  <input
+                    className="input"
+                    value={form.username}
+                    onChange={(e) => setForm({ ...form, username: e.target.value })}
+                    placeholder="dispatcher"
+                    autoComplete="off"
+                  />
+                </label>
+                <label style={{ margin: 0 }}>
+                  <div style={{ marginBottom: 6 }}>
+                    {form.id ? t('usersPage.passwordKeep') : t('usersPage.password')}
+                  </div>
+                  <input
+                    className="input"
+                    type="password"
+                    value={form.password}
+                    onChange={(e) => setForm({ ...form, password: e.target.value })}
+                    autoComplete="new-password"
+                  />
+                </label>
               </div>
-              {form.role === 'admin' ? (
-                <p style={{ color: 'var(--text-muted, #888)', margin: 0 }}>
-                  {t('usersPage.adminNote')}
-                </p>
-              ) : (
-                <div className="grid grid-2">
-                  {groups.map((group) => (
-                    <div key={group.key} style={{ marginBottom: 12 }}>
-                      <div style={{ fontWeight: 600, marginBottom: 6 }}>
-                        {t(`permGroup.${group.key}`, group.key)}
-                      </div>
-                      {group.perms.map((perm) => (
+
+              <label style={{ display: 'block', marginTop: 12, marginBottom: 0 }}>
+                <div style={{ marginBottom: 6 }}>{t('usersPage.role')}</div>
+                <select
+                  className="input"
+                  value={form.role}
+                  onChange={(e) => changeRole(e.target.value)}
+                >
+                  {(schema?.roles ?? []).map((role) => (
+                    <option key={role} value={role}>
+                      {roleLabel(role)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {/* Группы пользователя */}
+              <div style={{ marginTop: 16 }}>
+                <div style={{ marginBottom: 8, fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                  {t('usersPage.groupsLabel')}
+                </div>
+                {userGroups.length === 0 ? (
+                  <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: 0 }}>
+                    {t('usersPage.groupEmpty')}
+                  </p>
+                ) : (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                    {userGroups.map((g) => {
+                      const checked = form.groupIds.includes(g.id)
+                      return (
                         <label
-                          key={perm}
+                          key={g.id}
                           style={{
-                            display: 'flex',
+                            display: 'inline-flex',
                             alignItems: 'center',
-                            gap: 8,
-                            padding: '4px 0',
+                            gap: 6,
+                            margin: 0,
+                            padding: '5px 10px',
+                            borderRadius: 6,
+                            border: `1px solid ${checked ? 'var(--accent)' : 'var(--border)'}`,
+                            background: checked ? 'rgba(91, 127, 255, 0.16)' : 'var(--bg-secondary)',
+                            color: 'var(--text-primary)',
                             cursor: 'pointer',
+                            fontSize: 13,
                           }}
                         >
                           <input
                             type="checkbox"
-                            checked={form.permissions[perm] === true}
-                            onChange={() => togglePerm(perm)}
+                            checked={checked}
+                            onChange={() => toggleFormGroup(g.id)}
                           />
-                          <span>{t(`perm.${perm}`, perm)}</span>
+                          <span>{g.name}</span>
                         </label>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Источник прав: индивидуальные настройки или наследование из групп */}
+              <div style={{ marginTop: 16 }}>
+                <div style={{ marginBottom: 8, fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                  {t('usersPage.permissionsSource')}
+                </div>
+                <div className="grid grid-2" style={{ gap: 10 }}>
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 10,
+                      margin: 0,
+                      padding: '9px 12px',
+                      borderRadius: 8,
+                      border: `1px solid ${form.permissionsMode === 'individual' ? 'var(--accent)' : 'var(--border)'}`,
+                      background: form.permissionsMode === 'individual' ? 'rgba(91, 127, 255, 0.12)' : 'var(--bg-secondary)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="permissionsMode"
+                      checked={form.permissionsMode === 'individual'}
+                      onChange={() => setForm({ ...form, permissionsMode: 'individual' })}
+                      style={{ marginTop: 3 }}
+                    />
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                        {t('usersPage.modeIndividual')}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
+                        {t('usersPage.modeIndividualHint')}
+                      </div>
+                    </div>
+                  </label>
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 10,
+                      margin: 0,
+                      padding: '9px 12px',
+                      borderRadius: 8,
+                      border: `1px solid ${form.permissionsMode === 'group' ? 'var(--accent)' : 'var(--border)'}`,
+                      background: form.permissionsMode === 'group' ? 'rgba(91, 127, 255, 0.12)' : 'var(--bg-secondary)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="permissionsMode"
+                      checked={form.permissionsMode === 'group'}
+                      onChange={() => setForm({ ...form, permissionsMode: 'group' })}
+                      style={{ marginTop: 3 }}
+                    />
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                        {t('usersPage.modeGroup')}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
+                        {t('usersPage.modeGroupHint')}
+                      </div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              {/* Номер SIP меняется отдельным запросом и только при правке:
+                  новому человеку он выдаётся сам, а смена ломает уже
+                  настроенный телефон. */}
+              {form.id && (
+                <label style={{ display: 'block', marginTop: 12, marginBottom: 0 }}>
+                  <div style={{ marginBottom: 6 }}>{t('usersPage.sipNumber')}</div>
+                  <input
+                    className="input"
+                    value={form.sipNumber}
+                    onChange={(e) => setForm({ ...form, sipNumber: e.target.value })}
+                    placeholder="301"
+                    inputMode="numeric"
+                    style={{ maxWidth: 160 }}
+                  />
+                  <div style={{ color: 'var(--text-muted, #888)', fontSize: 12, marginTop: 4 }}>
+                    {t('usersPage.sipNumberHint')}
+                  </div>
+                </label>
+              )}
+
+              {/* Куда учётной записи можно входить. Две независимые галочки:
+                  бывает и «только веб» (дежурный за компьютером), и «только
+                  приложение» (сотрудник с телефоном). */}
+              <div style={{ marginTop: 18 }}>
+                <div style={{ marginBottom: 8, fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                  {t('usersPage.clients')}
+                </div>
+                <div className="grid grid-2" style={{ gap: 10 }}>
+                  <label style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    margin: 0,
+                    padding: '9px 12px',
+                    borderRadius: 8,
+                    border: `1px solid ${form.webAccess ? 'var(--accent)' : 'var(--border)'}`,
+                    background: form.webAccess ? 'rgba(91, 127, 255, 0.12)' : 'var(--bg-secondary)',
+                    color: 'var(--text-primary)',
+                    cursor: 'pointer',
+                  }}>
+                    <input
+                      type="checkbox"
+                      checked={form.webAccess}
+                      onChange={(e) => setForm({ ...form, webAccess: e.target.checked })}
+                    />
+                    <span>{t('usersPage.clientWeb')}</span>
+                  </label>
+                  <label style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    margin: 0,
+                    padding: '9px 12px',
+                    borderRadius: 8,
+                    border: `1px solid ${form.appAccess ? 'var(--accent)' : 'var(--border)'}`,
+                    background: form.appAccess ? 'rgba(91, 127, 255, 0.12)' : 'var(--bg-secondary)',
+                    color: 'var(--text-primary)',
+                    cursor: 'pointer',
+                  }}>
+                    <input
+                      type="checkbox"
+                      checked={form.appAccess}
+                      onChange={(e) => setForm({ ...form, appAccess: e.target.checked })}
+                    />
+                    <span>{t('usersPage.clientApp')}</span>
+                  </label>
+                </div>
+                {/* Оба снятых флажка сервер отклонит — предупреждаем заранее,
+                    чтобы это не выглядело как ошибка сохранения. */}
+                {!form.webAccess && !form.appAccess && (
+                  <p style={{ color: 'var(--danger)', fontSize: 13, margin: '8px 0 0' }}>
+                    {t('usersPage.clientNone')}
+                  </p>
+                )}
+              </div>
+
+              <div style={{ marginTop: 18, opacity: form.permissionsMode === 'individual' && form.role === 'admin' ? 0.55 : 1 }}>
+                <div style={{ marginBottom: 8, fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                  {form.permissionsMode === 'group'
+                    ? t('usersPage.inheritedFromGroups')
+                    : t('usersPage.permissions')}
+                </div>
+                {form.permissionsMode === 'group' ? (
+                  form.groupIds.length === 0 ? (
+                    <p style={{ color: 'var(--warning)', fontSize: 13, margin: 0 }}>
+                      {t('usersPage.inheritedNoGroups')}
+                    </p>
+                  ) : inheritedPreview.isAdmin ? (
+                    <p style={{ color: 'var(--text-secondary)', fontSize: 13, margin: 0 }}>
+                      {t('usersPage.inheritedAdmin')}
+                    </p>
+                  ) : (
+                    <PermissionCardsGrid
+                      sections={groups}
+                      permissions={inheritedPreview.permissions}
+                      readOnly
+                    />
+                  )
+                ) : form.role === 'admin' ? (
+                  <p style={{ color: 'var(--text-secondary)', fontSize: 13, margin: 0 }}>
+                    {t('usersPage.adminNote')}
+                  </p>
+                ) : (
+                  <PermissionCardsGrid
+                    sections={groups}
+                    permissions={form.permissions}
+                    onToggle={togglePerm}
+                  />
+                )}
+              </div>
+
+              {/* Ключи доступа к API: отдельный способ входа для нативных
+                  клиентов (OpenIPC Viewer и подобных). Токен сессии живёт
+                  сутки, а клиенту на компьютере пришлось бы хранить пароль —
+                  ключ же отзывается одной кнопкой. */}
+              {form.id && (
+                <div style={{ marginTop: 20 }}>
+                  <div style={{ marginBottom: 6, fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                    {t('usersPage.apiKeys')}
+                  </div>
+                  <p
+                    style={{
+                      color: 'var(--text-secondary)',
+                      fontSize: 12,
+                      margin: '0 0 8px',
+                    }}
+                  >
+                    {t('usersPage.apiKeysHint')}
+                  </p>
+
+                  {keysLoading ? (
+                    <div style={{ padding: 8 }}>
+                      <span className="spinner" />
+                    </div>
+                  ) : keys.length === 0 ? (
+                    <p style={{ color: 'var(--text-secondary)', fontSize: 13, margin: 0 }}>
+                      {t('usersPage.apiKeysEmpty')}
+                    </p>
+                  ) : (
+                    <div style={{ display: 'grid', gap: 6 }}>
+                      {keys.map((key) => (
+                        <div
+                          key={key.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: '8px 10px',
+                            border: '1px solid var(--border)',
+                            borderRadius: 8,
+                            background: 'var(--bg-secondary)',
+                            // Отозванный ключ виден, но приглушён: он больше не
+                            // работает, и путать его с действующим нельзя.
+                            opacity: key.revoked_at ? 0.5 : 1,
+                          }}
+                        >
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontWeight: 600, fontSize: 13 }}>{key.name}</div>
+                            <div
+                              style={{
+                                color: 'var(--text-secondary)',
+                                fontSize: 12,
+                              }}
+                            >
+                              {key.prefix}…{' · '}
+                              {key.last_used_at
+                                ? t('usersPage.keyLastUsed', {
+                                    time: formatDateTime(key.last_used_at),
+                                  })
+                                : t('usersPage.keyNeverUsed')}
+                              {key.revoked_at && ` · ${t('usersPage.keyRevoked')}`}
+                            </div>
+                          </div>
+                          {!key.revoked_at && (
+                            <button
+                              className="btn btn-outline btn-sm"
+                              onClick={() => void revokeKey(key)}
+                              disabled={keyBusy}
+                            >
+                              {t('usersPage.keyRevoke')}
+                            </button>
+                          )}
+                        </div>
                       ))}
                     </div>
-                  ))}
+                  )}
+
+                  {/* Выданный ключ показывается один раз: в базе лежит хэш. */}
+                  {issuedKey && (
+                    <div style={{ marginTop: 10 }}>
+                      <div style={{ fontSize: 12, marginBottom: 4 }}>
+                        {t('usersPage.keyIssuedHint')}
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <input
+                          className="input"
+                          readOnly
+                          value={issuedKey}
+                          onFocus={(e) => e.currentTarget.select()}
+                          style={{ flex: 1, fontFamily: 'monospace' }}
+                        />
+                        <button className="btn btn-outline btn-sm" onClick={() => void copyKey()}>
+                          {t('usersPage.keyCopy')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center' }}>
+                    <input
+                      className="input"
+                      value={newKeyName}
+                      onChange={(e) => setNewKeyName(e.target.value)}
+                      placeholder={t('usersPage.keyNamePlaceholder')}
+                      style={{ flex: 1 }}
+                    />
+                    <button
+                      className="btn btn-outline btn-sm"
+                      onClick={() => void issueKey()}
+                      disabled={keyBusy}
+                      style={{ flexShrink: 0 }}
+                    >
+                      {keyBusy ? t('usersPage.keyCreating') : t('usersPage.keyCreate')}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
 
-            {/* Ключи доступа к API: отдельный способ входа для нативных
-                клиентов (OpenIPC Viewer и подобных). Токен сессии живёт
-                сутки, а клиенту на компьютере пришлось бы хранить пароль —
-                ключ же отзывается одной кнопкой. */}
-            {form.id && (
-              <div style={{ marginTop: 20 }}>
-                <div style={{ marginBottom: 8, fontWeight: 600 }}>
-                  {t('usersPage.apiKeys')}
-                </div>
-                <p
-                  style={{
-                    color: 'var(--text-muted, #888)',
-                    fontSize: 12,
-                    margin: '0 0 8px',
-                  }}
-                >
-                  {t('usersPage.apiKeysHint')}
-                </p>
-
-                {keysLoading ? (
-                  <div style={{ padding: 8 }}>
-                    <span className="spinner" />
-                  </div>
-                ) : keys.length === 0 ? (
-                  <p style={{ color: 'var(--text-muted, #888)', margin: 0 }}>
-                    {t('usersPage.apiKeysEmpty')}
-                  </p>
-                ) : (
-                  <div style={{ display: 'grid', gap: 6 }}>
-                    {keys.map((key) => (
-                      <div
-                        key={key.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8,
-                          padding: '6px 8px',
-                          border: '1px solid var(--border, #333)',
-                          borderRadius: 8,
-                          // Отозванный ключ виден, но приглушён: он больше не
-                          // работает, и путать его с действующим нельзя.
-                          opacity: key.revoked_at ? 0.5 : 1,
-                        }}
-                      >
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ fontWeight: 600 }}>{key.name}</div>
-                          <div
-                            style={{
-                              color: 'var(--text-muted, #888)',
-                              fontSize: 12,
-                            }}
-                          >
-                            {key.prefix}…{' · '}
-                            {key.last_used_at
-                              ? t('usersPage.keyLastUsed', {
-                                  time: formatDateTime(key.last_used_at),
-                                })
-                              : t('usersPage.keyNeverUsed')}
-                            {key.revoked_at && ` · ${t('usersPage.keyRevoked')}`}
-                          </div>
-                        </div>
-                        {!key.revoked_at && (
-                          <button
-                            className="btn btn-outline btn-sm"
-                            onClick={() => void revokeKey(key)}
-                            disabled={keyBusy}
-                          >
-                            {t('usersPage.keyRevoke')}
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Выданный ключ показывается один раз: в базе лежит хэш. */}
-                {issuedKey && (
-                  <div style={{ marginTop: 10 }}>
-                    <div style={{ fontSize: 12, marginBottom: 4 }}>
-                      {t('usersPage.keyIssuedHint')}
-                    </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <input
-                        className="input"
-                        readOnly
-                        value={issuedKey}
-                        onFocus={(e) => e.currentTarget.select()}
-                        style={{ flex: 1, fontFamily: 'monospace' }}
-                      />
-                      <button className="btn btn-outline btn-sm" onClick={() => void copyKey()}>
-                        {t('usersPage.keyCopy')}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                  <input
-                    className="input"
-                    value={newKeyName}
-                    onChange={(e) => setNewKeyName(e.target.value)}
-                    placeholder={t('usersPage.keyNamePlaceholder')}
-                    style={{ flex: 1 }}
-                  />
-                  <button
-                    className="btn btn-outline btn-sm"
-                    onClick={() => void issueKey()}
-                    disabled={keyBusy}
-                  >
-                    {keyBusy ? t('usersPage.keyCreating') : t('usersPage.keyCreate')}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 20 }}>
+            <div className="modal-footer" style={{ marginTop: 16, paddingTop: 12, flexShrink: 0 }}>
               <button className="btn btn-outline" onClick={() => setForm(null)}>
                 {t('usersPage.cancel')}
               </button>

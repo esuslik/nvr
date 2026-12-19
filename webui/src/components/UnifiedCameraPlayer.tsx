@@ -4,6 +4,7 @@ import { Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from 'lucide-react
 import {
   eventsAPI,
   recordingsAPI,
+  type CalendarDay,
   type Camera,
   type DetectionEvent,
   type TimelineDetectionMark,
@@ -12,12 +13,14 @@ import {
 import { useToast } from '../context/ToastContext'
 import { useServerClock } from '../hooks/useServerClock'
 import {
+  dayBoundsInZone,
   formatClockInZone,
+  shiftDateIso,
   todayIsoInZone,
   zoneOffsetSecondsAt,
 } from '../utils/cameraTimezone'
 import ArchiveDetectionOverlay from './ArchiveDetectionOverlay'
-import CanvasTimeline from './CanvasTimeline'
+import CanvasTimeline, { type TimelineDetectionAbsMark } from './CanvasTimeline'
 import LivePlayer from './LivePlayer'
 
 export interface UnifiedCameraPlayerProps {
@@ -47,8 +50,20 @@ interface PreparedChunk {
   endMs: number
 }
 
+interface DayTimelineData {
+  date: string
+  items: TimelineItem[]
+  detections: TimelineDetectionMark[]
+  dayStartMs: number
+  dayEndMs: number
+  timezone?: string
+  tzOffsetSec?: number
+}
+
 const SPEEDS = [0.5, 1, 1.5, 2]
 const TIMELINE_REFRESH_MS = 60_000
+const VISIBLE_FETCH_DEBOUNCE_MS = 120
+const MAX_FETCH_DATES_PER_DRAG = 7
 
 /**
  * Единый плеер камеры: живой эфир (WebRTC/MSE) + архивные MP4-фрагменты + шкала.
@@ -102,12 +117,27 @@ export default function UnifiedCameraPlayer({
 
   const [mode, setMode] = useState<'live' | 'archive'>('live')
   const [selectedDate, setSelectedDate] = useState<string>(() => effectiveToday)
+  const [snapRequest, setSnapRequest] = useState<{ date: string; seq: number } | null>(() => ({
+    date: effectiveToday,
+    seq: 1,
+  }))
+  const snapSeqRef = useRef(1)
   const manualDateSelectedRef = useRef(false)
-  const [items, setItems] = useState<TimelineItem[]>([])
-  const [detections, setDetections] = useState<TimelineDetectionMark[]>([])
-  const [loadingTimeline, setLoadingTimeline] = useState(false)
+  const [dayCache, setDayCache] = useState<Record<string, DayTimelineData>>({})
+  const dayCacheRef = useRef<Record<string, DayTimelineData>>({})
+  const inFlightDatesRef = useRef<Set<string>>(new Set())
+  const cacheEpochRef = useRef(0)
+  const [loadingDatesCount, setLoadingDatesCount] = useState(0)
+  const visibleRangeRef = useRef<{ start: number; end: number } | null>(null)
+  const fetchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [calendarDays, setCalendarDays] = useState<Record<string, CalendarDay>>({})
+  const [calendarLoading, setCalendarLoading] = useState(false)
+  // Счётчик поколения защищает календарь от устаревших ответов при быстром переключении камер.
+  const calendarEpochRef = useRef(0)
 
-  const [activeChunkIndex, setActiveChunkIndex] = useState<number | null>(null)
+  // Храним ID фрагмента, а не индекс: при подгрузке прошлых дней во время
+  // прокрутки массив sortedChunks растёт спереди, и индекс бы съехал.
+  const [activeChunkId, setActiveChunkId] = useState<string | null>(null)
   const [playheadMs, setPlayheadMs] = useState<number>(() => Date.now())
   const [seekEpoch, setSeekEpoch] = useState(0)
   const pendingOffsetSecRef = useRef(0)
@@ -118,17 +148,83 @@ export default function UnifiedCameraPlayer({
   const [speed, setSpeed] = useState(1)
   const [archiveEvents, setArchiveEvents] = useState<DetectionEvent[]>([])
 
+  const requestSnap = useCallback((targetDate: string) => {
+    snapSeqRef.current += 1
+    setSnapRequest({ date: targetDate, seq: snapSeqRef.current })
+  }, [])
+
   // При смене камеры сбрасываем просмотр в текущий живой эфир, чтобы не
   // остаться на архивном фрагменте предыдущей камеры.
   useEffect(() => {
+    const initialDate = todayIsoInZone(camera.timezone || undefined, effectiveOffsetSec)
     manualDateSelectedRef.current = false
+    calendarEpochRef.current += 1
+    cacheEpochRef.current += 1
+    if (fetchDebounceRef.current) {
+      clearTimeout(fetchDebounceRef.current)
+      fetchDebounceRef.current = null
+    }
+    dayCacheRef.current = {}
+    inFlightDatesRef.current.clear()
+    setDayCache({})
+    setLoadingDatesCount(0)
+    setCalendarDays({})
     setMode('live')
-    setActiveChunkIndex(null)
+    setActiveChunkId(null)
     setTimelineZone(null)
-    setSelectedDate(todayIsoInZone(camera.timezone || undefined, effectiveOffsetSec))
+    setSelectedDate(initialDate)
+    requestSnap(initialDate)
     setPlayheadMs(Date.now())
     setArchiveEvents([])
+  }, [camera.id, camera.timezone, requestSnap])
+
+  // Подгружаем реальное наличие записей за месяц для календаря в плеере.
+  // Передаём часовой пояс камеры, чтобы подсветка чисел совпадала со шкалой суток.
+  const loadCalendarMonth = useCallback(async (year: number, month: number, background = false) => {
+    const epoch = calendarEpochRef.current
+    const monthPrefix = `${year}-${String(month).padStart(2, '0')}-`
+    if (!background) setCalendarLoading(true)
+    try {
+      const res = await recordingsAPI.calendar({
+        year,
+        month,
+        camera_id: camera.id,
+        tz: camera.timezone || undefined,
+      })
+      if (epoch !== calendarEpochRef.current) return
+      setCalendarDays((prev) => {
+        const next: Record<string, CalendarDay> = {}
+        // Удаляем прежние записи только за обновляемый месяц, чтобы очищенные
+        // ретеншном дни сразу переставали подсвечиваться.
+        for (const [k, v] of Object.entries(prev)) {
+          if (!k.startsWith(monthPrefix)) next[k] = v
+        }
+        for (const d of res.data.days || []) {
+          next[d.date] = d
+        }
+        return next
+      })
+    } catch {
+      // При временной ошибке оставляем уже загруженные отметки без сброса.
+    } finally {
+      if (!background && epoch === calendarEpochRef.current) {
+        setCalendarLoading(false)
+      }
+    }
   }, [camera.id, camera.timezone])
+
+  const handleCalendarMonthChange = useCallback((year: number, month: number) => {
+    void loadCalendarMonth(year, month, false)
+  }, [loadCalendarMonth])
+
+  // При смене месяца выбранной даты заранее подгружаем его наличие архива,
+  // чтобы при открытии календаря доступные числа были видны сразу.
+  const selectedMonthKey = selectedDate.slice(0, 7)
+  useEffect(() => {
+    const [y, m] = selectedMonthKey.split('-').map(Number)
+    if (!Number.isFinite(y) || !Number.isFinite(m)) return
+    void loadCalendarMonth(y, m, false)
+  }, [selectedMonthKey, loadCalendarMonth])
 
   // Когда приходит часовой пояс сервера или камеры и оператор в LIVE (не выбирал
   // прошлый день вручную), переводим дату шкалы на «сегодня в поясе камеры».
@@ -136,51 +232,152 @@ export default function UnifiedCameraPlayer({
     if (mode !== 'live' || manualDateSelectedRef.current) return
     if (selectedDate !== effectiveToday) {
       setSelectedDate(effectiveToday)
+      requestSnap(effectiveToday)
     }
-  }, [effectiveToday, mode, selectedDate])
+  }, [effectiveToday, mode, requestSnap, selectedDate])
 
-  // Загружаем раскладку дня и корзины движения/детекций с шагом 15 с.
-  const loadTimeline = useCallback(async (background = false) => {
-    if (!background) setLoadingTimeline(true)
+  // Загружаем раскладку указанных суток в общий кеш дней (с дедупликацией
+  // запросов и защитой от устаревших ответов при смене камеры).
+  const fetchDay = useCallback(async (targetDate: string, opts?: { background?: boolean; force?: boolean }) => {
+    const background = Boolean(opts?.background)
+    const force = Boolean(opts?.force)
+    if (!force && dayCacheRef.current[targetDate]) return
+    if (inFlightDatesRef.current.has(targetDate)) return
+
+    const epoch = cacheEpochRef.current
+    inFlightDatesRef.current.add(targetDate)
+    if (!background) setLoadingDatesCount((c) => c + 1)
+
     try {
       const res = await recordingsAPI.timeline({
-        date: selectedDate,
+        date: targetDate,
         camera_id: camera.id,
         tz: camera.timezone || undefined,
         bucket_sec: 15,
       })
-      setItems(res.data.items || [])
-      setDetections(res.data.detections || [])
-      setTimelineZone({
-        date: res.data.date || selectedDate,
+      if (epoch !== cacheEpochRef.current) return
+
+      const fallbackBounds = dayBoundsInZone(
+        targetDate,
+        camera.timezone || res.data.timezone || undefined,
+        res.data.tz_offset_sec,
+      )
+      const dayStartMs =
+        res.data.day_start_ms !== undefined && res.data.day_end_ms !== undefined && res.data.day_end_ms > res.data.day_start_ms
+          ? res.data.day_start_ms
+          : fallbackBounds.dayStartMs
+      const dayEndMs =
+        res.data.day_start_ms !== undefined && res.data.day_end_ms !== undefined && res.data.day_end_ms > res.data.day_start_ms
+          ? res.data.day_end_ms
+          : fallbackBounds.dayEndMs
+
+      const entry: DayTimelineData = {
+        date: res.data.date || targetDate,
+        items: res.data.items || [],
+        detections: res.data.detections || [],
+        dayStartMs,
+        dayEndMs,
         timezone: res.data.timezone || undefined,
         tzOffsetSec: res.data.tz_offset_sec,
-        dayStartMs: res.data.day_start_ms,
-        dayEndMs: res.data.day_end_ms,
+      }
+      dayCacheRef.current = { ...dayCacheRef.current, [targetDate]: entry }
+      setDayCache((prev) => ({ ...prev, [targetDate]: entry }))
+
+      setTimelineZone((prev) => {
+        if (prev && prev.date === targetDate && prev.timezone === entry.timezone && prev.tzOffsetSec === entry.tzOffsetSec) {
+          return prev
+        }
+        return {
+          date: entry.date,
+          timezone: entry.timezone,
+          tzOffsetSec: entry.tzOffsetSec,
+          dayStartMs: entry.dayStartMs,
+          dayEndMs: entry.dayEndMs,
+        }
       })
     } catch {
-      if (!background) {
-        setItems([])
-        setDetections([])
-      }
+      // При ошибке не кешируем день, чтобы повторная прокрутка могла повторить запрос.
     } finally {
-      if (!background) setLoadingTimeline(false)
+      inFlightDatesRef.current.delete(targetDate)
+      if (!background && epoch === cacheEpochRef.current) {
+        setLoadingDatesCount((c) => Math.max(0, c - 1))
+      }
     }
-  }, [camera.id, camera.timezone, selectedDate])
+  }, [camera.id, camera.timezone])
+
+  // Загружаем выбранную дату сразу и заранее подгружаем предыдущий день,
+  // чтобы первая прокрутка влево через 00:00 сразу показала архив без мигания.
+  useEffect(() => {
+    void fetchDay(selectedDate, { background: false })
+    const prevDate = shiftDateIso(selectedDate, -1)
+    if (prevDate <= effectiveToday) {
+      void fetchDay(prevDate, { background: true })
+    }
+  }, [effectiveToday, fetchDay, selectedDate])
+
+  // Следим за видимым окном шкалы во время перетаскивания: обновляем дату в шапке
+  // по центру окна и лениво догружаем все попавшие в окно дни.
+  const handleVisibleRangeChange = useCallback((startMs: number, endMs: number, userDriven: boolean) => {
+    visibleRangeRef.current = { start: startMs, end: endMs }
+    const centerMs = (startMs + endMs) / 2
+    const centerDate = todayIsoInZone(effectiveTz, effectiveOffsetSec, centerMs)
+    const clampedCenter = centerDate > effectiveToday ? effectiveToday : centerDate
+    if (userDriven) {
+      setSelectedDate((prev) => (prev === clampedCenter ? prev : clampedCenter))
+      manualDateSelectedRef.current = clampedCenter !== effectiveToday
+    }
+
+    const missing: string[] = []
+    let cursor = todayIsoInZone(effectiveTz, effectiveOffsetSec, startMs)
+    const lastVisible = todayIsoInZone(effectiveTz, effectiveOffsetSec, Math.max(startMs, endMs - 1))
+    const upper = lastVisible > effectiveToday ? effectiveToday : lastVisible
+    while (cursor <= upper && missing.length < MAX_FETCH_DATES_PER_DRAG) {
+      if (!dayCacheRef.current[cursor] && !inFlightDatesRef.current.has(cursor)) {
+        missing.push(cursor)
+      }
+      cursor = shiftDateIso(cursor, 1)
+    }
+
+    if (fetchDebounceRef.current) {
+      clearTimeout(fetchDebounceRef.current)
+      fetchDebounceRef.current = null
+    }
+    if (missing.length > 0) {
+      fetchDebounceRef.current = setTimeout(() => {
+        fetchDebounceRef.current = null
+        for (const d of missing) {
+          void fetchDay(d, { background: false })
+        }
+      }, VISIBLE_FETCH_DEBOUNCE_MS)
+    }
+  }, [effectiveOffsetSec, effectiveToday, effectiveTz, fetchDay])
 
   useEffect(() => {
-    void loadTimeline(false)
-  }, [loadTimeline])
+    return () => {
+      if (fetchDebounceRef.current) {
+        clearTimeout(fetchDebounceRef.current)
+      }
+    }
+  }, [])
 
-  // Для сегодняшних суток обновляем шкалу раз в минуту, чтобы новые закрытые
-  // 5-минутные файлы и свежие метки движения появлялись без перезагрузки страницы.
+  // Если на экране виден сегодняшний день, обновляем его раз в минуту, чтобы
+  // новые закрытые 5-минутные файлы и свежие метки появлялись без перезагрузки.
   useEffect(() => {
-    if (selectedDate !== effectiveToday) return
     const timer = setInterval(() => {
-      void loadTimeline(true)
+      const range = visibleRangeRef.current
+      const todayBounds = dayBoundsInZone(effectiveToday, effectiveTz, effectiveOffsetSec)
+      const todayVisible =
+        !range || (range.end >= todayBounds.dayStartMs && range.start <= todayBounds.dayEndMs)
+      if (!todayVisible && selectedDate !== effectiveToday) return
+
+      void fetchDay(effectiveToday, { background: true, force: true })
+      const [y, m] = effectiveToday.split('-').map(Number)
+      if (Number.isFinite(y) && Number.isFinite(m)) {
+        void loadCalendarMonth(y, m, true)
+      }
     }, TIMELINE_REFRESH_MS)
     return () => clearInterval(timer)
-  }, [effectiveToday, loadTimeline, selectedDate])
+  }, [effectiveOffsetSec, effectiveToday, effectiveTz, fetchDay, loadCalendarMonth, selectedDate])
 
   // В режиме LIVE двигаем иглу текущего времени раз в секунду.
   useEffect(() => {
@@ -192,8 +389,35 @@ export default function UnifiedCameraPlayer({
     return () => clearInterval(timer)
   }, [mode])
 
+  // Объединяем фрагменты и метки движения из всех загруженных дней.
+  const allItems = useMemo<TimelineItem[]>(() => {
+    const byId = new Map<string, TimelineItem>()
+    for (const day of Object.values(dayCache)) {
+      for (const it of day.items) {
+        byId.set(it.id, it)
+      }
+    }
+    return Array.from(byId.values())
+  }, [dayCache])
+
+  const allDetections = useMemo<TimelineDetectionAbsMark[]>(() => {
+    const out: TimelineDetectionAbsMark[] = []
+    for (const day of Object.values(dayCache)) {
+      const span = Math.max(1, day.dayEndMs - day.dayStartMs)
+      for (const m of day.detections) {
+        out.push({
+          startMs: day.dayStartMs + m.start_ratio * span,
+          endMs: day.dayStartMs + Math.max(m.end_ratio, m.start_ratio + 1 / 5760) * span,
+          kind: m.kind || 'object',
+          count: m.count || 1,
+        })
+      }
+    }
+    return out
+  }, [dayCache])
+
   const sortedChunks = useMemo<PreparedChunk[]>(() => {
-    return items
+    return allItems
       .filter((it) => Boolean(it.file_path))
       .map((it) => ({
         id: it.id,
@@ -205,12 +429,18 @@ export default function UnifiedCameraPlayer({
       }))
       .filter((c) => Number.isFinite(c.startMs) && Number.isFinite(c.endMs) && c.endMs > c.startMs)
       .sort((a, b) => a.startMs - b.startMs)
-  }, [items])
+  }, [allItems])
+
+  const activeChunkIndex = useMemo(() => {
+    if (!activeChunkId) return null
+    const idx = sortedChunks.findIndex((c) => c.id === activeChunkId)
+    return idx >= 0 ? idx : null
+  }, [activeChunkId, sortedChunks])
 
   const activeChunk =
-    activeChunkIndex !== null && activeChunkIndex >= 0 && activeChunkIndex < sortedChunks.length
-      ? sortedChunks[activeChunkIndex]
-      : null
+    activeChunkIndex !== null ? sortedChunks[activeChunkIndex] : null
+
+  const loadingTimeline = loadingDatesCount > 0
 
   // Следующий подряд фрагмент предзагружаем заранее, чтобы при переходе между
   // 5-минутными файлами браузер не тратил секунду на открытие нового соединения.
@@ -279,43 +509,56 @@ export default function UnifiedCameraPlayer({
   const handleReturnLive = useCallback(() => {
     manualDateSelectedRef.current = false
     setMode('live')
-    setActiveChunkIndex(null)
+    setActiveChunkId(null)
     setSelectedDate(effectiveToday)
+    requestSnap(effectiveToday)
     setPlayheadMs(Date.now())
-  }, [effectiveToday])
+  }, [effectiveToday, requestSnap])
 
   const handleDateChange = useCallback((nextDate: string) => {
     manualDateSelectedRef.current = nextDate !== effectiveToday
     setSelectedDate(nextDate)
-  }, [effectiveToday])
+    requestSnap(nextDate)
+    void fetchDay(nextDate, { background: false })
+  }, [effectiveToday, fetchDay, requestSnap])
 
   const handleSeek = useCallback((targetMs: number) => {
-    if (selectedDate === effectiveToday && targetMs >= Date.now() - 3000) {
+    const targetDate = todayIsoInZone(effectiveTz, effectiveOffsetSec, targetMs)
+    if (targetDate === effectiveToday && targetMs >= Date.now() - 3000) {
       handleReturnLive()
       return
     }
-    if (sortedChunks.length === 0) {
-      toast.info(t('timelinePlayer.noArchiveForDay'))
-      return
-    }
 
-    // Если несколько фрагментов перекрываются по времени, берём самый свежий
-    // (с наибольшим startMs <= targetMs), а в пустом разрыве — ближайший следующий.
-    let chosenIdx = -1
+    // Ищем фрагмент, покрывающий целевое время, по всем загруженным дням.
+    let chosen: PreparedChunk | null = null
     for (let i = 0; i < sortedChunks.length; i++) {
       const c = sortedChunks[i]
       if (c.startMs <= targetMs && targetMs < c.endMs) {
-        chosenIdx = i
+        chosen = c
       }
     }
 
     let chosenStartTarget = targetMs
     let gapJump = false
 
-    if (chosenIdx === -1) {
-      const nextIdx = sortedChunks.findIndex((c) => c.startMs >= targetMs)
-      chosenIdx = nextIdx >= 0 ? nextIdx : sortedChunks.length - 1
-      chosenStartTarget = sortedChunks[chosenIdx].startMs
+    if (!chosen) {
+      const dayEntry = dayCacheRef.current[targetDate]
+      if (!dayEntry) {
+        // День ещё не успел подгрузиться после резкого перетаскивания — запрашиваем его
+        // вместо ложного сообщения об отсутствии архива.
+        void fetchDay(targetDate, { background: false })
+        return
+      }
+      const dayChunks = sortedChunks.filter(
+        (c) => c.endMs > dayEntry.dayStartMs && c.startMs < dayEntry.dayEndMs,
+      )
+      if (dayChunks.length === 0) {
+        toast.info(t('timelinePlayer.noArchiveForDay'))
+        return
+      }
+      const nextChunk = dayChunks.find((c) => c.startMs >= targetMs)
+      chosen = nextChunk || dayChunks[dayChunks.length - 1]
+      chosenStartTarget = chosen.startMs
       gapJump = true
     }
 
@@ -323,15 +566,14 @@ export default function UnifiedCameraPlayer({
       toast.info(t('timelinePlayer.noArchiveAtTime'))
     }
 
-    const chunk = sortedChunks[chosenIdx]
-    const offsetSec = Math.max(0, (chosenStartTarget - chunk.startMs) / 1000)
+    const offsetSec = Math.max(0, (chosenStartTarget - chosen.startMs) / 1000)
     pendingOffsetSecRef.current = offsetSec
-    setActiveChunkIndex(chosenIdx)
+    setActiveChunkId(chosen.id)
     setMode('archive')
     setArchivePlaying(true)
-    setPlayheadMs(chunk.startMs + offsetSec * 1000)
+    setPlayheadMs(chosen.startMs + offsetSec * 1000)
     setSeekEpoch((e) => e + 1)
-  }, [effectiveToday, handleReturnLive, selectedDate, sortedChunks, t, toast])
+  }, [effectiveOffsetSec, effectiveToday, effectiveTz, fetchDay, handleReturnLive, sortedChunks, t, toast])
 
   const handleArchiveEnded = useCallback(() => {
     if (activeChunkIndex === null || !activeChunk) return
@@ -339,19 +581,20 @@ export default function UnifiedCameraPlayer({
     if (nextIdx < sortedChunks.length) {
       const next = sortedChunks[nextIdx]
       pendingOffsetSecRef.current = 0
-      setActiveChunkIndex(nextIdx)
+      setActiveChunkId(next.id)
       setArchivePlaying(true)
       setPlayheadMs(next.startMs)
       setSeekEpoch((e) => e + 1)
       return
     }
     // Если последний фрагмент сегодняшнего дня доиграл до конца, плавно возвращаемся в LIVE.
-    if (selectedDate === effectiveToday) {
+    const activeDay = todayIsoInZone(effectiveTz, effectiveOffsetSec, activeChunk.startMs)
+    if (activeDay === effectiveToday) {
       handleReturnLive()
     } else {
       setArchivePlaying(false)
     }
-  }, [activeChunk, activeChunkIndex, effectiveToday, handleReturnLive, selectedDate, sortedChunks])
+  }, [activeChunk, activeChunkIndex, effectiveOffsetSec, effectiveToday, effectiveTz, handleReturnLive, sortedChunks])
 
   const toggleArchivePlay = () => {
     const v = archiveVideoRef.current
@@ -588,15 +831,18 @@ export default function UnifiedCameraPlayer({
       <CanvasTimeline
         date={selectedDate}
         onDateChange={handleDateChange}
+        snapRequest={snapRequest}
+        onVisibleRangeChange={handleVisibleRangeChange}
         timeZone={effectiveTz}
         tzOffsetSec={effectiveOffsetSec}
-        dayStartMsOverride={timelineZone?.date === selectedDate ? timelineZone.dayStartMs : undefined}
-        dayEndMsOverride={timelineZone?.date === selectedDate ? timelineZone.dayEndMs : undefined}
-        items={items}
-        detections={detections}
+        items={allItems}
+        detections={allDetections}
         mode={mode}
         playheadMs={playheadMs}
         loading={loadingTimeline}
+        calendarDays={calendarDays}
+        calendarLoading={calendarLoading}
+        onCalendarMonthChange={handleCalendarMonthChange}
         onSeek={handleSeek}
         onLive={handleReturnLive}
       />

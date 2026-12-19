@@ -172,8 +172,75 @@ export interface Camera {
   osd?: CameraOSD
   /** Часовой пояс камеры (IANA, например Asia/Yekaterinburg). Пусто — пояс сервера. */
   timezone?: string
+  /** Основная группа камеры, открываемая по умолчанию в списке камер рядом с плеером. */
+  primary_group_id?: string
   created_at: string
   updated_at: string
+}
+
+export interface EffectiveCameraProfile {
+  connection_format: string
+  rtsp_main_template: string
+  rtsp_sub_template: string
+  rtsp_default_port: number
+  default_username: string
+  default_channel: number
+  monitor_method: string
+  supports_ssh: boolean
+  ssh_port: number
+  supports_web: boolean
+  web_protocol: string
+  web_port: number
+  web_path: string
+}
+
+export interface CameraCatalogModel {
+  id: string
+  vendor_id: string
+  name: string
+  connection_format: string
+  rtsp_main_template: string
+  rtsp_sub_template: string
+  rtsp_default_port: number | null
+  default_username: string
+  default_channel: number | null
+  monitor_method: string
+  supports_ssh: boolean | null
+  ssh_port: number | null
+  supports_web: boolean | null
+  web_protocol: string
+  web_port: number | null
+  web_path: string
+  notes: string
+  effective: EffectiveCameraProfile
+}
+
+export interface CameraCatalogVendor {
+  id: string
+  code: string
+  name: string
+  connection_format: string
+  rtsp_main_template: string
+  rtsp_sub_template: string
+  rtsp_default_port: number
+  default_username: string
+  default_channel: number
+  monitor_method: string
+  supports_ssh: boolean
+  ssh_port: number
+  supports_web: boolean
+  web_protocol: string
+  web_port: number
+  web_path: string
+  notes: string
+  is_system: boolean
+  models: CameraCatalogModel[]
+}
+
+export interface CameraCatalogListResponse {
+  vendors: CameraCatalogVendor[]
+  connection_formats: string[]
+  monitor_methods: string[]
 }
 
 export interface CameraCommandResult {
@@ -1892,6 +1959,15 @@ export const camerasAPI = {
     username?: string; password?: string;
     channel_number?: number;
     timezone?: string;
+    primary_group_id?: string;
+    catalog_vendor_id?: string;
+    catalog_model_id?: string;
+    rtsp_port?: number;
+    stream_channel?: number;
+    ssh_port?: number;
+    web_port?: number;
+    web_protocol?: string;
+    web_path?: string;
   }) => api.post<Camera>('/cameras', data),
   update: (id: string, data: {
     name?: string; rtsp_url?: string; main_stream?: string; sub_stream?: string;
@@ -1904,6 +1980,16 @@ export const camerasAPI = {
     osd?: CameraOSD;
     // timezone — часовой пояс камеры (IANA). Пустая строка — пояс сервера.
     timezone?: string;
+    // primary_group_id — основная группа камеры. Пустая строка — снять выбор.
+    primary_group_id?: string;
+    catalog_vendor_id?: string;
+    catalog_model_id?: string;
+    rtsp_port?: number;
+    stream_channel?: number;
+    ssh_port?: number;
+    web_port?: number;
+    web_protocol?: string;
+    web_path?: string;
   }) => api.patch<Camera>(`/cameras/${id}`, data),
   delete: (id: string) => api.delete(`/cameras/${id}`),
   // Перезапуск стримера камеры (служба Majestic на OpenIPC)
@@ -3990,13 +4076,43 @@ export const detectionEnginesAPI = {
 // --- Пользователи и права ---
 
 /** Учётная запись сервера. */
+export type PermissionsMode = 'individual' | 'group'
+
+export interface RoleDefinition {
+  slug: string
+  name: string
+  description: string
+  permissions: Record<string, boolean>
+  is_system: boolean
+  is_admin: boolean
+  user_count: number
+  group_count: number
+}
+
+export interface UserGroup {
+  id: string
+  name: string
+  description: string
+  role_slugs: string[]
+  user_ids: string[]
+  member_count: number
+  has_admin_role: boolean
+  effective_permissions: string[]
+}
+
 export interface UserAccount {
   id: string
   username: string
   role: string
+  /** Источник прав: индивидуальные настройки учётной записи или наследование из групп. */
+  permissions_mode?: PermissionsMode
   /** Разрешённые права: `{"cameras.view": true}`. У администратора пусто —
    *  у него полный доступ по роли. */
   permissions?: Record<string, boolean>
+  /** Итоговые действующие права (уже с учётом наследования из групп). */
+  effective_permissions?: Record<string, boolean>
+  /** Идентификаторы групп пользователей, в которые входит учётная запись. */
+  group_ids?: string[]
   created_at?: string
   /**
    * Доступ закрыт администратором.
@@ -4060,6 +4176,7 @@ export interface UsersSchema {
   roles: string[]
   presets: Record<string, string[]>
   permissions: string[]
+  role_details?: RoleDefinition[]
 }
 
 /** Свои данные и права: по ним интерфейс строит меню и кнопки. */
@@ -4070,6 +4187,20 @@ export interface CurrentUser {
   permissions: Record<string, boolean>
 }
 
+export const cameraCatalogAPI = {
+  listVendors: () => api.get<CameraCatalogListResponse>('/camera-catalog/vendors'),
+  createVendor: (data: Omit<CameraCatalogVendor, 'id' | 'is_system' | 'models'>) =>
+    api.post<CameraCatalogVendor>('/camera-catalog/vendors', data),
+  updateVendor: (id: string, data: Omit<CameraCatalogVendor, 'id' | 'code' | 'is_system' | 'models'>) =>
+    api.put<CameraCatalogVendor>(`/camera-catalog/vendors/${id}`, data),
+  deleteVendor: (id: string) => api.delete(`/camera-catalog/vendors/${id}`),
+  createModel: (vendorId: string, data: Omit<CameraCatalogModel, 'id' | 'vendor_id' | 'effective'>) =>
+    api.post<CameraCatalogVendor>(`/camera-catalog/vendors/${vendorId}/models`, data),
+  updateModel: (id: string, data: Omit<CameraCatalogModel, 'id' | 'vendor_id' | 'effective'>) =>
+    api.put<CameraCatalogVendor>(`/camera-catalog/models/${id}`, data),
+  deleteModel: (id: string) => api.delete(`/camera-catalog/models/${id}`),
+}
+
 export const usersAPI = {
   list: () => api.get<UserAccount[]>('/users'),
   schema: () => api.get<UsersSchema>('/users/schema'),
@@ -4077,7 +4208,9 @@ export const usersAPI = {
     username: string
     password: string
     role: string
+    permissions_mode?: PermissionsMode
     permissions: Record<string, boolean>
+    group_ids?: string[]
     web_access?: boolean
     app_access?: boolean
   }) => api.post<UserAccount>('/users', data),
@@ -4089,12 +4222,47 @@ export const usersAPI = {
       username?: string
       password?: string
       role?: string
+      permissions_mode?: PermissionsMode
       permissions?: Record<string, boolean>
+      group_ids?: string[]
       web_access?: boolean
       app_access?: boolean
     }
   ) => api.put<UserAccount>(`/users/${id}`, data),
   remove: (id: string) => api.delete(`/users/${id}`),
+  listRoles: () => api.get<RoleDefinition[]>('/roles'),
+  createRole: (data: {
+    slug: string
+    name: string
+    description?: string
+    permissions: Record<string, boolean>
+  }) => api.post<RoleDefinition>('/roles', data),
+  updateRole: (
+    slug: string,
+    data: {
+      name: string
+      description?: string
+      permissions: Record<string, boolean>
+    }
+  ) => api.put<RoleDefinition>(`/roles/${encodeURIComponent(slug)}`, data),
+  deleteRole: (slug: string) => api.delete(`/roles/${encodeURIComponent(slug)}`),
+  listGroups: () => api.get<UserGroup[]>('/user-groups'),
+  createGroup: (data: {
+    name: string
+    description?: string
+    role_slugs: string[]
+    user_ids: string[]
+  }) => api.post<UserGroup>('/user-groups', data),
+  updateGroup: (
+    id: string,
+    data: {
+      name: string
+      description?: string
+      role_slugs: string[]
+      user_ids: string[]
+    }
+  ) => api.put<UserGroup>(`/user-groups/${id}`, data),
+  deleteGroup: (id: string) => api.delete(`/user-groups/${id}`),
   /**
    * Выдаёт одноразовый код подключения мобильного приложения.
    *
@@ -4286,6 +4454,11 @@ export const cameraGroupsAPI = {
   update: (id: string, data: { name: string; note: string; camera_ids: string[] }) =>
     api.put<CameraGroup>(`/camera-groups/${id}`, data),
   remove: (id: string) => api.delete(`/camera-groups/${id}`),
+  /** Назначает список групп одной камере (из карточки или при добавлении). */
+  setCameraGroups: (cameraId: string, groupIds: string[]) =>
+    api.put<{ camera_id: string; group_ids: string[] }>(`/cameras/${cameraId}/groups`, {
+      group_ids: groupIds,
+    }),
 }
 
 /** Статистика детекции: по часам, по камерам и текущая активность. */

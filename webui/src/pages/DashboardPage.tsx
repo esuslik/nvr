@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { statsAPI, Stats, GPUStat } from '../api/client'
 import { useAsync } from '../hooks/useApi'
+import { usePermissions } from '../context/PermissionsContext'
 import {
   Video, AlertTriangle, HardDrive, Shield, Wifi, WifiOff,
   Cpu, MemoryStick, Network, Gauge,
@@ -35,6 +36,13 @@ function num(value: number | null | undefined, digits = 1): string {
 
 export default function DashboardPage() {
   const { t } = useTranslation()
+  const { can } = usePermissions()
+  const canViewCameras = can('cameras.view')
+  const canViewEvents = can('events.view')
+  const canViewACS = can('acs.view')
+  const canViewSIP = can('sip.view')
+  const canViewArchive = can('archive.view')
+  const canManageSettings = can('settings.manage')
   const { data: stats, loading, refetch } = useAsync<Stats>(() => statsAPI.get())
 
   // Показатели меняются каждую секунду, и обновлять страницу вручную
@@ -68,7 +76,7 @@ export default function DashboardPage() {
 
   // Показатели сервера идут следующим рядом к счётчикам камер: они
   // меняются каждую секунду, поэтому показываются текущими, без средних.
-  const hwCards = [
+  const hwCards = canManageSettings ? [
     {
       label: t('dashboardPage.cpu'),
       value: `${num(s.cpu_usage_percent)}%`,
@@ -98,10 +106,10 @@ export default function DashboardPage() {
           })
         : t('dashboardPage.gpuNone'),
     },
-  ]
+  ] : []
 
   const cards = [
-    {
+    canViewCameras && {
       label: t('dashboardPage.totalCameras'),
       value: s.total_cameras,
       icon: Video,
@@ -113,20 +121,20 @@ export default function DashboardPage() {
           ? ` · ${t('dashboardPage.disabledCount', { count: s.disabled_cameras })}`
           : ''),
     },
-    { label: t('dashboardPage.events24h'), value: s.total_events_24h, icon: AlertTriangle },
-    {
+    canViewEvents && { label: t('dashboardPage.events24h'), value: s.total_events_24h, icon: AlertTriangle },
+    canViewACS && {
       label: t('dashboardPage.acsControllers'),
       value: s.acs_total,
       icon: Shield,
       sub: t('dashboardPage.onlineCount', { count: s.acs_online }),
     },
-    {
+    canManageSettings && {
       label: t('dashboardPage.diskUsed'),
       value: `${s.disk_used_gb.toFixed(1)} GB`,
       icon: HardDrive,
       sub: `${t('dashboardPage.ofTotal', { total: s.disk_total_gb.toFixed(0) })} GB`,
     },
-  ]
+  ].filter(Boolean) as Array<{ label: string; value: number | string; icon: any; sub?: string }>
 
   return (
     <div>
@@ -155,7 +163,7 @@ export default function DashboardPage() {
           лежит на своём разделе. Общая цифра по корню о нём ничего не
           говорит, а оператору нужно знать, куда пишется и сколько осталось
           именно там. */}
-      {(s.storage?.length ?? 0) > 0 && (
+      {(canManageSettings || canViewArchive) && (s.storage?.length ?? 0) > 0 && (
         <div style={{ marginTop: 32 }}>
           <h2 style={{ marginBottom: 16, fontSize: 18 }}>{t('dashboardPage.storage')}</h2>
           <div className="grid grid-2">
@@ -221,9 +229,11 @@ export default function DashboardPage() {
       )}
 
       {/* Быстрые действия */}
+      {(canViewCameras || canViewACS || canViewSIP) && (
       <div style={{ marginTop: 32 }}>
         <h2 style={{ marginBottom: 16, fontSize: 18 }}>{t('dashboardPage.systemState')}</h2>
         <div className="grid grid-3">
+          {canViewCameras && (
           <div className="card">
             <h3 style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
               <Wifi size={18} style={{ color: s.online_cameras > 0 ? 'var(--success)' : 'var(--danger)' }} />
@@ -234,6 +244,8 @@ export default function DashboardPage() {
               {s.total_cameras === 0 && t('dashboardPage.noCameras')}
             </div>
           </div>
+          )}
+          {canViewACS && (
           <div className="card">
             <h3 style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
               <Shield size={18} style={{ color: s.acs_online > 0 ? 'var(--success)' : 'var(--danger)' }} />
@@ -244,6 +256,8 @@ export default function DashboardPage() {
               {s.acs_total === 0 && t('dashboardPage.noControllers')}
             </div>
           </div>
+          )}
+          {canViewSIP && (
           <div className="card">
             <h3 style={{ marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
               <Wifi size={18} style={{ color: s.sip_online > 0 ? 'var(--success)' : 'var(--danger)' }} />
@@ -254,11 +268,13 @@ export default function DashboardPage() {
               {s.sip_total === 0 && t('dashboardPage.noIntercom')}
             </div>
           </div>
+          )}
         </div>
       </div>
+      )}
 
-      {/* Подробности железа и сети: то, что не влезло в карточки, но нужно
-          при разборе «почему тормозит» — средняя нагрузка, трафик, ошибки. */}
+      {/* Подробности железа и сети: только для администратора настроек сервера. */}
+      {canManageSettings && (
       <div style={{ marginTop: 32 }}>
         <h2 style={{ marginBottom: 16, fontSize: 18 }}>{t('dashboardPage.hardware')}</h2>
         <div className="grid grid-2">
@@ -356,6 +372,7 @@ export default function DashboardPage() {
           </div>
         </div>
       </div>
+      )}
     </div>
   )
 }

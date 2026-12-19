@@ -7,14 +7,18 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"io"
+	"net"
+	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/nvr/backend/internal/domain"
-	"github.com/nvr/backend/internal/repository/postgres"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/image/draw"
 )
@@ -45,6 +49,18 @@ const (
 	// previewMaxWidth — предел ширины отдаваемого кадра. Камеры отдают
 	// до 4K (мегабайты на кадр), тогда как плитке хватает 640 точек.
 	previewMaxWidth = 640
+	// previewCompactWidth — ширина кадра для компактного списка камер,
+	// чтобы таблица не тянула лишний трафик и декодировалась мгновенно.
+	previewCompactWidth = 240
+	// previewCollectInterval — как часто фоновый сборщик обновляет превью
+	// на диске. Раз в минуту достаточно для живой оценки обстановки без
+	// постоянных запросов к камерам при открытии страницы в браузере.
+	previewCollectInterval = 1 * time.Minute
+	// previewCollectConcurrency — сколько камер опрашивается параллельно при
+	// фоновом сохранении превью на диск.
+	previewCollectConcurrency = 3
+	// previewGo2rtcTimeout — предел ожидания готового кадра от go2rtc.
+	previewGo2rtcTimeout = 5 * time.Second
 	// previewRetryDelay — пауза перед первой повторной попыткой. Камера
 	// формирует кадры с частотой jpeg.fps (обычно 5 в секунду), поэтому
 	// запрос, сделанный в неудачный момент, отклоняется с 503.
@@ -107,15 +123,26 @@ const (
 	previewBusyBackoff = 2 * time.Minute
 )
 
-// CameraPreviewService отдаёт кадры с камер.
+// CameraPreviewRepo определяет минимальный набор методов репозитория камер,
+// нужный сервису превью (и для фонового сбора, и для разового запроса).
+type CameraPreviewRepo interface {
+	List(ctx context.Context) ([]domain.Camera, error)
+	GetByID(ctx context.Context, id uuid.UUID) (*domain.Camera, error)
+}
+
+// CameraPreviewService собирает превью-кадры камер на диск и отдаёт их по HTTP.
 type CameraPreviewService struct {
-	repo *postgres.CameraRepo
+	repo       CameraPreviewRepo
+	storageDir string
+	go2rtcAPI  string
+	httpClient *http.Client
 
 	mu    sync.Mutex
 	cache map[uuid.UUID]*previewEntry
 	// busyUntil — до какого момента камеру не спрашивать за кадром.
 	// Заполняется, когда камера не смогла отдать кадр: см. previewBusyBackoff.
-	busyUntil map[uuid.UUID]time.Time
+	busyUntil  map[uuid.UUID]time.Time
+	refreshing map[uuid.UUID]bool
 }
 
 type previewEntry struct {
@@ -128,22 +155,133 @@ type previewEntry struct {
 	slow bool
 }
 
-func NewCameraPreviewService(repo *postgres.CameraRepo) *CameraPreviewService {
+func NewCameraPreviewService(repo CameraPreviewRepo) *CameraPreviewService {
 	return &CameraPreviewService{
-		repo:      repo,
-		cache:     make(map[uuid.UUID]*previewEntry),
-		busyUntil: make(map[uuid.UUID]time.Time),
+		repo:       repo,
+		httpClient: &http.Client{Timeout: previewGo2rtcTimeout},
+		cache:      make(map[uuid.UUID]*previewEntry),
+		busyUntil:  make(map[uuid.UUID]time.Time),
+		refreshing: make(map[uuid.UUID]bool),
 	}
+}
+
+// WithStorageDir задаёт каталог на диске для хранения снимков превью.
+// При наличии каталога браузер получает последний сохранённый кадр с диска
+// за миллисекунду вместо ожидания ответа от камеры.
+func (s *CameraPreviewService) WithStorageDir(dir string) *CameraPreviewService {
+	dir = strings.TrimSpace(dir)
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Warn().Str("dir", dir).Err(err).Msg("не удалось создать каталог превью камер")
+		} else {
+			s.storageDir = dir
+		}
+	}
+	return s
+}
+
+// WithGo2rtcAPI подключает API go2rtc для быстрого снятия JPEG-кадра
+// из уже открытого медиапотока без лишних RTSP-сессий к камере.
+func (s *CameraPreviewService) WithGo2rtcAPI(apiURL string) *CameraPreviewService {
+	s.go2rtcAPI = strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	return s
+}
+
+// Start запускает фоновое сохранение превью всех активных камер на диск раз в минуту.
+func (s *CameraPreviewService) Start(ctx context.Context) {
+	if s.storageDir != "" {
+		if err := os.MkdirAll(s.storageDir, 0o755); err != nil {
+			log.Warn().Str("dir", s.storageDir).Err(err).Msg("фоновый сбор превью: каталог недоступен")
+		}
+	}
+
+	s.collectAll(ctx)
+
+	ticker := time.NewTicker(previewCollectInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.collectAll(ctx)
+		}
+	}
+}
+
+// collectAll по очереди (с ограниченным параллелизмом) снимает свежие кадры
+// со всех включённых камер и сохраняет их на диск.
+func (s *CameraPreviewService) collectAll(ctx context.Context) {
+	if s.repo == nil {
+		return
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cameras, err := s.repo.List(listCtx)
+	cancel()
+	if err != nil {
+		log.Warn().Err(err).Msg("не удалось получить список камер для обновления превью")
+		return
+	}
+
+	enabled := make([]domain.Camera, 0, len(cameras))
+	for _, cam := range cameras {
+		if cam.Enabled {
+			enabled = append(enabled, cam)
+		}
+	}
+	if len(enabled) == 0 {
+		return
+	}
+
+	jobs := make(chan domain.Camera, len(enabled))
+	for _, cam := range enabled {
+		jobs <- cam
+	}
+	close(jobs)
+
+	workers := previewCollectConcurrency
+	if len(enabled) < workers {
+		workers = len(enabled)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for cam := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				c := cam
+				camCtx, camCancel := context.WithTimeout(ctx, PreviewRequestTimeout)
+				if _, err := s.captureAndSave(camCtx, &c); err != nil {
+					log.Debug().Str("camera_id", c.ID.String()).Err(err).
+						Msg("фоновое обновление превью камеры не удалось")
+				}
+				camCancel()
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // Frame возвращает кадр камеры в JPEG.
 //
-// width — желаемая ширина; 0 или значение больше предела означает
-// «подогнать под предел». Готовый кадр кэшируется на несколько секунд,
-// чтобы обновление списка камер не превращалось в запрос на каждую плитку.
+// При настроенном каталоге хранения отдаёт последний снимок сразу с диска
+// (без ожидания ответа от камеры), а при устаревании старше минуты
+// запускает асинхронное обновление в фоне.
 func (s *CameraPreviewService) Frame(ctx context.Context, id uuid.UUID, width int) ([]byte, string, error) {
 	if width <= 0 || width > previewMaxWidth {
 		width = previewMaxWidth
+	}
+
+	if frame, stale, ok := s.readFromDisk(id, width); ok {
+		if stale {
+			s.refreshAsync(id)
+		}
+		return frame, "image/jpeg", nil
 	}
 
 	if frame, ct, ok := s.fromCache(id, width); ok {
@@ -166,34 +304,11 @@ func (s *CameraPreviewService) Frame(ctx context.Context, id uuid.UUID, width in
 	if err != nil {
 		return nil, "", err
 	}
-	if cam.IP == "" {
-		return nil, "", fmt.Errorf("у камеры не задан IP-адрес")
+	if !cam.Enabled {
+		return nil, "", fmt.Errorf("камера отключена")
 	}
 
-	username, password := credentialsFromSettings(cam.Settings)
-
-	// Кадр по HTTP: у камер OpenIPC это /image.jpg, у сторонних устройств
-	// адрес другой. Перебираем известные варианты, пока какой-нибудь
-	// не ответит кадром.
-	raw, err := fetchPreviewHTTP(ctx, cam.IP, username, password)
-
-	// slow помечает кадр, полученный из видеопотока: такие кадры
-	// готовятся дольше и кэшируются на больший срок.
-	slow := false
-	if err != nil {
-		// HTTP-кадра нет: либо у камеры нет такого эндпоинта, либо она
-		// отклоняет запросы кадра (у части моделей счётчики показывают
-		// сотни запросов против единиц ответов — проверено на .41).
-		// Поток при этом читается, поэтому берём кадр из него.
-		if fromStream, streamErr := s.fetchPreviewFromStream(ctx, cam); streamErr == nil {
-			raw = fromStream
-			err = nil
-			slow = true
-		} else {
-			log.Debug().Str("камера", cam.IP).Err(streamErr).
-				Msg("кадр из потока тоже не получен")
-		}
-	}
+	frame640, err := s.captureAndSave(ctx, cam)
 	if err != nil {
 		// Камера не отдала кадр. Помечаем её занятой на время, чтобы
 		// следующие запросы списка не проходили те же повторы заново:
@@ -211,17 +326,249 @@ func (s *CameraPreviewService) Frame(ctx context.Context, id uuid.UUID, width in
 		return nil, "", fmt.Errorf("камера %s: %w", cam.IP, err)
 	}
 
-	// Уменьшаем кадр на сервере: отдавать в браузер полноразмерный
-	// JPEG с 4K-камеры нерационально, а ресайз стоит доли миллисекунды.
-	frame, err := resizeJPEG(raw, width)
+	if width <= previewCompactWidth {
+		if compact, ok := s.readCompactFile(id); ok {
+			return compact, "image/jpeg", nil
+		}
+	}
+	if width < 480 {
+		if resized, resizeErr := resizeJPEG(frame640, width); resizeErr == nil {
+			return resized, "image/jpeg", nil
+		}
+	}
+	return frame640, "image/jpeg", nil
+}
+
+// captureAndSave снимает свежий кадр с камеры, ресайзит до 640px и 240px,
+// атомарно записывает на диск и обновляет кэш в памяти.
+func (s *CameraPreviewService) captureAndSave(ctx context.Context, cam *domain.Camera) ([]byte, error) {
+	raw, err := s.captureRawFrame(ctx, cam)
+	if err != nil {
+		return nil, err
+	}
+
+	frame640, err := resizeJPEG(raw, previewMaxWidth)
 	if err != nil {
 		log.Debug().Str("камера", cam.IP).Err(err).
 			Msg("не удалось уменьшить кадр, отдаём как есть")
-		frame = raw
+		frame640 = raw
 	}
 
-	s.putCache(id, width, frame, slow)
-	return frame, "image/jpeg", nil
+	frame240, err := resizeJPEG(frame640, previewCompactWidth)
+	if err != nil {
+		frame240 = frame640
+	}
+
+	if err := s.writeToDisk(cam.ID, frame640, frame240); err != nil {
+		log.Warn().Str("camera_id", cam.ID.String()).Err(err).
+			Msg("не удалось сохранить превью камеры на диск")
+	}
+
+	s.putCache(cam.ID, previewMaxWidth, frame640, false)
+	return frame640, nil
+}
+
+// captureRawFrame пробует получить кадр самым дешёвым способом:
+// сначала из go2rtc (поток уже открыт сервером), затем по HTTP (если IP не
+// содержит нестандартный RTSP-порт), и в последнюю очередь через ffmpeg по RTSP.
+func (s *CameraPreviewService) captureRawFrame(ctx context.Context, cam *domain.Camera) ([]byte, error) {
+	var lastErr error
+
+	if s.go2rtcAPI != "" {
+		raw, err := s.fetchPreviewFromGo2rtc(ctx, cam.ID)
+		if err == nil {
+			return raw, nil
+		}
+		lastErr = err
+	}
+
+	if cam.IP != "" && shouldTryHTTPPreview(cam.IP) {
+		username, password := credentialsFromSettings(cam.Settings)
+		raw, err := fetchPreviewHTTP(ctx, cam.IP, username, password)
+		if err == nil {
+			return raw, nil
+		}
+		lastErr = err
+	}
+
+	fromStream, streamErr := s.fetchPreviewFromStream(ctx, cam)
+	if streamErr == nil {
+		return fromStream, nil
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("%v; поток: %w", lastErr, streamErr)
+	}
+	return nil, streamErr
+}
+
+// fetchPreviewFromGo2rtc берёт готовый кадр через HTTP API go2rtc.
+// Поскольку медиасервер уже держит RTSP-соединение с камерой, получение
+// снимка не открывает на устройстве лишнюю сессию и занимает доли секунды.
+func (s *CameraPreviewService) fetchPreviewFromGo2rtc(ctx context.Context, id uuid.UUID) ([]byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, previewGo2rtcTimeout)
+	defer cancel()
+
+	endpoint := s.go2rtcAPI + "/api/frame.jpeg?src=" + id.String()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("go2rtc HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if err != nil {
+		return nil, err
+	}
+	if !isJPEG(data) {
+		return nil, fmt.Errorf("go2rtc вернул не JPEG")
+	}
+	return data, nil
+}
+
+// shouldTryHTTPPreview проверяет, имеет ли смысл опрашивать HTTP-кадр напрямую по IP.
+// На удалённых камерах в поле IP часто сохранён проброшенный RTSP-порт (например
+// 198.51.100.10:42554): HTTP-запрос туда заведомо не отвечает и только тратит таймаут.
+func shouldTryHTTPPreview(ip string) bool {
+	trimmed := strings.TrimSpace(ip)
+	if trimmed == "" {
+		return false
+	}
+	_, port, err := net.SplitHostPort(trimmed)
+	if err != nil || port == "" {
+		return true
+	}
+	return port == "80" || port == "8080"
+}
+
+func (s *CameraPreviewService) diskPaths(id uuid.UUID) (mainPath, compactPath string) {
+	if s.storageDir == "" {
+		return "", ""
+	}
+	base := id.String()
+	return filepath.Join(s.storageDir, base+".jpg"), filepath.Join(s.storageDir, base+"_240.jpg")
+}
+
+func (s *CameraPreviewService) writeToDisk(id uuid.UUID, frame640, frame240 []byte) error {
+	mainPath, compactPath := s.diskPaths(id)
+	if mainPath == "" {
+		return nil
+	}
+	if err := os.MkdirAll(s.storageDir, 0o755); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(mainPath, frame640); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(compactPath, frame240); err != nil {
+		return err
+	}
+	return nil
+}
+
+// writeFileAtomic пишет во временный файл и атомарно переименовывает,
+// чтобы отдающие обработчики никогда не прочитали частично записанный JPEG.
+func writeFileAtomic(target string, data []byte) error {
+	tmp := fmt.Sprintf("%s.tmp.%d", target, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (s *CameraPreviewService) readCompactFile(id uuid.UUID) ([]byte, bool) {
+	_, compactPath := s.diskPaths(id)
+	if compactPath == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(compactPath)
+	if err != nil || !isJPEG(data) {
+		return nil, false
+	}
+	return data, true
+}
+
+func (s *CameraPreviewService) readFromDisk(id uuid.UUID, width int) ([]byte, bool, bool) {
+	mainPath, compactPath := s.diskPaths(id)
+	if mainPath == "" {
+		return nil, false, false
+	}
+
+	if width <= previewCompactWidth {
+		if info, err := os.Stat(compactPath); err == nil {
+			if data, readErr := os.ReadFile(compactPath); readErr == nil && isJPEG(data) {
+				if width < previewCompactWidth {
+					if resized, err := resizeJPEG(data, width); err == nil {
+						data = resized
+					}
+				}
+				return data, time.Since(info.ModTime()) > previewCollectInterval, true
+			}
+		}
+	}
+
+	info, err := os.Stat(mainPath)
+	if err != nil {
+		return nil, false, false
+	}
+	data, err := os.ReadFile(mainPath)
+	if err != nil || !isJPEG(data) {
+		return nil, false, false
+	}
+	stale := time.Since(info.ModTime()) > previewCollectInterval
+
+	// Для запрашиваемой ширины 480px (плитка) или 640px файл 640px отдаём без
+	// повторного ресайза, чтобы экономить CPU при открытии списка.
+	if width < 480 {
+		if resized, resizeErr := resizeJPEG(data, width); resizeErr == nil {
+			data = resized
+		}
+	}
+	return data, stale, true
+}
+
+// refreshAsync запускает фоновое обновление одного превью, если оно ещё не идёт.
+func (s *CameraPreviewService) refreshAsync(id uuid.UUID) {
+	if s.repo == nil || s.isBusy(id) {
+		return
+	}
+	s.mu.Lock()
+	if s.refreshing[id] {
+		s.mu.Unlock()
+		return
+	}
+	s.refreshing[id] = true
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.refreshing, id)
+			s.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), PreviewRequestTimeout)
+		defer cancel()
+
+		cam, err := s.repo.GetByID(ctx, id)
+		if err != nil || !cam.Enabled {
+			return
+		}
+		if _, err := s.captureAndSave(ctx, cam); err != nil {
+			s.markBusy(id)
+			log.Debug().Str("camera_id", id.String()).Err(err).
+				Msg("фоновое обновление устаревшего превью не удалось")
+		}
+	}()
 }
 
 // previewPaths — адреса кадра у разных вендоров.

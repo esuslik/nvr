@@ -32,6 +32,7 @@ export default function AudioSettingsPanel({ cameraId, talkWanted }: Props) {
   // показывает режим «только чтение», а не даёт нажать «Сохранить» впустую.
   const { can } = usePermissions()
   const canEdit = can('cameras.manage')
+  const canTalk = can('audio.talk')
   const [settings, setSettings] = useState<AudioSettings | null>(null)
   const [status, setStatus] = useState<AudioStatus | null>(null)
   // Статус грузится отдельно от настроек: он ждёт ответа камеры.
@@ -154,188 +155,184 @@ export default function AudioSettingsPanel({ cameraId, talkWanted }: Props) {
 
   return (
     <div>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
-        <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 15, margin: 0 }}>
-          <Volume2 size={18} style={{ color: 'var(--accent)' }} />
-          {t('audioPanel.title')}
-        </h3>
-        <button
-          className="btn btn-primary btn-sm"
-          onClick={save}
-          disabled={!dirty || saving || !canEdit}
-          title={canEdit ? undefined : t('audioPanel.readOnlyHint')}
-        >
-          {saving ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
-          {t('audioPanel.save')}
-        </button>
-      </div>
+      {canEdit && (
+        <>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
+            <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 15, margin: 0 }}>
+              <Volume2 size={18} style={{ color: 'var(--accent)' }} />
+              {t('audioPanel.title')}
+            </h3>
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={save}
+              disabled={!dirty || saving}
+            >
+              {saving ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
+              {t('audioPanel.save')}
+            </button>
+          </div>
 
-      {!canEdit && (
-        <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: -8, marginBottom: 12 }}>
-          {t('audioPanel.readOnlyHint')}
-        </p>
+          {/* Состояние потока — важнее всего для диагностики: показывает, какой
+              кодек отдаёт камера и работает ли перекодирование в AAC. */}
+          <div style={{ marginBottom: 20, padding: 12, background: 'rgba(0,0,0,0.02)', borderRadius: 8 }}>
+            <StatusRow
+              label={t('audioPanel.rowTrack')}
+              value={statusLoading
+                ? <span style={{ color: 'var(--text-secondary)' }}>…</span>
+                : status?.available
+                  ? <span style={{ color: 'var(--success)' }}>{t('audioPanel.yes')}</span>
+                  : <span style={{ color: 'var(--text-secondary)' }}>{t('audioPanel.no')}</span>}
+            />
+            <StatusRow
+              label={t('audioPanel.rowCameraCodec')}
+              value={<span style={{ fontFamily: 'monospace' }}>
+                {status?.codec ? (codecLabel[status.codec] || status.codec) : '—'}
+              </span>}
+            />
+            <StatusRow
+              label={t('audioPanel.rowTranscoding')}
+              value={statusLoading
+                ? <span style={{ color: 'var(--text-secondary)' }}>…</span>
+                : status?.transcoding
+                  ? <span style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--success)' }}>
+                      <Activity size={14} /> {t('audioPanel.transcodingNow')}
+                    </span>
+                  : <span style={{ color: 'var(--text-secondary)' }}>
+                      {settings.transcode ? t('audioPanel.transcodingStopped') : t('audioPanel.transcodingNotNeeded')}
+                    </span>}
+            />
+            <StatusRow
+              label={t('audioPanel.rowAudio')}
+              value={statusLoading
+                ? <span style={{ color: 'var(--text-secondary)' }}>…</span>
+                : status?.audio_available
+                  ? <span style={{ color: 'var(--success)' }}>{t('audioPanel.audioPlaying')}</span>
+                  : <span style={{ color: 'var(--warning)' }}>{t('audioPanel.audioUnavailable')}</span>}
+            />
+          </div>
+
+          {/* Основные переключатели */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 20 }}>
+            <Toggle
+              label={t('audioPanel.micHasSound')}
+              hint={t('audioPanel.micHasSoundHint')}
+              checked={settings.has_microphone}
+              onChange={(v) => patch({ has_microphone: v })}
+              icon={settings.has_microphone ? <Mic size={16} /> : <MicOff size={16} />}
+            />
+            <Toggle
+              label={t('audioPanel.enableSound')}
+              hint={t('audioPanel.enableSoundHint')}
+              checked={settings.enabled}
+              onChange={(v) => patch({ enabled: v })}
+              icon={settings.enabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
+            />
+            <Toggle
+              label={t('audioPanel.transcodeAac')}
+              hint={t('audioPanel.transcodeAacHint')}
+              checked={settings.transcode}
+              onChange={(v) => patch({ transcode: v })}
+            />
+          </div>
+
+          {/* Громкость */}
+          <div style={{ marginBottom: 20 }}>
+            <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 6 }}>
+              <span>{t('audioPanel.volume')}</span>
+              <span style={{ color: 'var(--text-secondary)' }}>{Math.round(settings.volume * 100)}%</span>
+            </label>
+            <input
+              type="range" min={0} max={1} step={0.05}
+              value={settings.volume}
+              onChange={(e) => patch({ volume: Number(e.target.value) })}
+              style={{ width: '100%' }}
+            />
+          </div>
+
+          {/* Детекция звука */}
+          <h4 style={{ fontSize: 14, marginBottom: 10, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+            {t('audioPanel.detectTitle')}
+          </h4>
+          <Toggle
+            label={t('audioPanel.detectAudio')}
+            hint={t('audioPanel.detectAudioHint')}
+            checked={settings.detect_audio}
+            onChange={(v) => patch({ detect_audio: v })}
+          />
+
+          <div style={{ marginTop: 12, marginBottom: 16 }}>
+            <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 6 }}>
+              <span>{t('audioPanel.threshold')}</span>
+              <span style={{ color: 'var(--text-secondary)' }}>{Math.round(settings.audio_threshold * 100)}%</span>
+            </label>
+            <input
+              type="range" min={0} max={1} step={0.05}
+              value={settings.audio_threshold}
+              onChange={(e) => patch({ audio_threshold: Number(e.target.value) })}
+              disabled={!settings.detect_audio}
+              style={{ width: '100%' }}
+            />
+            <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>
+              {t('audioPanel.thresholdHint')}
+            </p>
+          </div>
+
+          {/* Обратная связь (динамик камеры) */}
+          <h4 style={{ fontSize: 14, marginBottom: 10, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+            {t('audioPanel.talkbackTitle')}
+          </h4>
+          <Toggle
+            label={t('audioPanel.speakerEnabled')}
+            hint={t('audioPanel.speakerEnabledHint')}
+            checked={settings.speaker_enabled}
+            onChange={(v) => patch({ speaker_enabled: v })}
+          />
+          {settings.speaker_enabled && (
+            <div style={{ marginTop: 12 }}>
+              <label style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>{t('audioPanel.speakerCodec')}</label>
+              <select
+                className="input"
+                value={settings.speaker_codec}
+                onChange={(e) => patch({ speaker_codec: e.target.value as AudioSettings['speaker_codec'] })}
+                style={{ maxWidth: 240 }}
+              >
+                <option value="g711">{t('audioPanel.speakerCodecG711')}</option>
+                <option value="aac">{t('audioPanel.speakerCodecAac')}</option>
+              </select>
+            </div>
+          )}
+        </>
       )}
 
-      {/* Состояние потока — важнее всего для диагностики: показывает, какой
-          кодек отдаёт камера и работает ли перекодирование в AAC. */}
-      <div style={{ marginBottom: 20, padding: 12, background: 'rgba(0,0,0,0.02)', borderRadius: 8 }}>
-        <StatusRow
-          label={t('audioPanel.rowTrack')}
-          value={statusLoading
-            ? <span style={{ color: 'var(--text-secondary)' }}>…</span>
-            : status?.available
-              ? <span style={{ color: 'var(--success)' }}>{t('audioPanel.yes')}</span>
-              : <span style={{ color: 'var(--text-secondary)' }}>{t('audioPanel.no')}</span>}
-        />
-        <StatusRow
-          label={t('audioPanel.rowCameraCodec')}
-          value={<span style={{ fontFamily: 'monospace' }}>
-            {status?.codec ? (codecLabel[status.codec] || status.codec) : '—'}
-          </span>}
-        />
-        <StatusRow
-          label={t('audioPanel.rowTranscoding')}
-          value={statusLoading
-            ? <span style={{ color: 'var(--text-secondary)' }}>…</span>
-            : status?.transcoding
-              ? <span style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--success)' }}>
-                  <Activity size={14} /> {t('audioPanel.transcodingNow')}
-                </span>
-              : <span style={{ color: 'var(--text-secondary)' }}>
-                  {settings.transcode ? t('audioPanel.transcodingStopped') : t('audioPanel.transcodingNotNeeded')}
-                </span>}
-        />
-        <StatusRow
-          label={t('audioPanel.rowAudio')}
-          value={statusLoading
-            ? <span style={{ color: 'var(--text-secondary)' }}>…</span>
-            : status?.audio_available
-              ? <span style={{ color: 'var(--success)' }}>{t('audioPanel.audioPlaying')}</span>
-              : <span style={{ color: 'var(--warning)' }}>{t('audioPanel.audioUnavailable')}</span>}
-        />
-      </div>
+      {/* Панель разговора: видна только тем, у кого есть право двусторонней связи или управления камерой. */}
+      {(canEdit || canTalk) && (
+        <>
+          <div style={{ marginTop: canEdit ? 14 : 0, paddingTop: canEdit ? 14 : 0, borderTop: canEdit ? '1px solid var(--border)' : 'none' }}>
+            <TalkPanel
+              cameraId={cameraId}
+              backchannel={!!status?.backchannel}
+              speakerEnabled={settings.speaker_enabled}
+              speakerPersisted={speakerSaved}
+              onEnableSpeaker={enableSpeaker}
+              talkWanted={talkWanted}
+            />
+          </div>
+          <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 10 }}>
+            {t('audioPanel.backchannelHint')}
+          </p>
 
-      {/* Основные переключатели */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 20 }}>
-        <Toggle
-          label={t('audioPanel.micHasSound')}
-          hint={t('audioPanel.micHasSoundHint')}
-          checked={settings.has_microphone}
-          onChange={(v) => patch({ has_microphone: v })}
-          icon={settings.has_microphone ? <Mic size={16} /> : <MicOff size={16} />}
-        />
-        <Toggle
-          label={t('audioPanel.enableSound')}
-          hint={t('audioPanel.enableSoundHint')}
-          checked={settings.enabled}
-          onChange={(v) => patch({ enabled: v })}
-          icon={settings.enabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
-        />
-        <Toggle
-          label={t('audioPanel.transcodeAac')}
-          hint={t('audioPanel.transcodeAacHint')}
-          checked={settings.transcode}
-          onChange={(v) => patch({ transcode: v })}
-        />
-      </div>
-
-      {/* Громкость */}
-      <div style={{ marginBottom: 20 }}>
-        <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 6 }}>
-          <span>{t('audioPanel.volume')}</span>
-          <span style={{ color: 'var(--text-secondary)' }}>{Math.round(settings.volume * 100)}%</span>
-        </label>
-        <input
-          type="range" min={0} max={1} step={0.05}
-          value={settings.volume}
-          onChange={(e) => patch({ volume: Number(e.target.value) })}
-          style={{ width: '100%' }}
-        />
-      </div>
-
-      {/* Детекция звука */}
-      <h4 style={{ fontSize: 14, marginBottom: 10, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
-        {t('audioPanel.detectTitle')}
-      </h4>
-      <Toggle
-        label={t('audioPanel.detectAudio')}
-        hint={t('audioPanel.detectAudioHint')}
-        checked={settings.detect_audio}
-        onChange={(v) => patch({ detect_audio: v })}
-      />
-
-      <div style={{ marginTop: 12, marginBottom: 16 }}>
-        <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 6 }}>
-          <span>{t('audioPanel.threshold')}</span>
-          <span style={{ color: 'var(--text-secondary)' }}>{Math.round(settings.audio_threshold * 100)}%</span>
-        </label>
-        <input
-          type="range" min={0} max={1} step={0.05}
-          value={settings.audio_threshold}
-          onChange={(e) => patch({ audio_threshold: Number(e.target.value) })}
-          disabled={!settings.detect_audio}
-          style={{ width: '100%' }}
-        />
-        <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>
-          {t('audioPanel.thresholdHint')}
-        </p>
-      </div>
-
-      {/* Обратная связь (динамик камеры) */}
-      <h4 style={{ fontSize: 14, marginBottom: 10, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
-        {t('audioPanel.talkbackTitle')}
-      </h4>
-      <Toggle
-        label={t('audioPanel.speakerEnabled')}
-        hint={t('audioPanel.speakerEnabledHint')}
-        checked={settings.speaker_enabled}
-        onChange={(v) => patch({ speaker_enabled: v })}
-      />
-      {settings.speaker_enabled && (
-        <div style={{ marginTop: 12 }}>
-          <label style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>{t('audioPanel.speakerCodec')}</label>
-          <select
-            className="input"
-            value={settings.speaker_codec}
-            onChange={(e) => patch({ speaker_codec: e.target.value as AudioSettings['speaker_codec'] })}
-            style={{ maxWidth: 240 }}
-          >
-            <option value="g711">{t('audioPanel.speakerCodecG711')}</option>
-            <option value="aac">{t('audioPanel.speakerCodecAac')}</option>
-          </select>
-        </div>
+          {/* Озвучка системой: текст, который синтезатор произносит на динамике камеры. */}
+          <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+            <h4 style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>
+              {t('speakPanel.title')}
+            </h4>
+            <SpeakPanel cameraId={cameraId} backchannel={!!status?.backchannel} />
+          </div>
+        </>
       )}
-
-      {/* Панель разговора: видна всегда (если камера умеет принимать звук).
-          Динамик включается сам при начале разговора — см. enableSpeaker.
-          Если камера не умеет принимать звук, панель объяснит это вместо
-          неработающей кнопки. */}
-      <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
-        <TalkPanel
-          cameraId={cameraId}
-          backchannel={!!status?.backchannel}
-          speakerEnabled={settings.speaker_enabled}
-          speakerPersisted={speakerSaved}
-          onEnableSpeaker={enableSpeaker}
-          talkWanted={talkWanted}
-        />
-      </div>
-	      <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 10 }}>
-	        {t('audioPanel.backchannelHint')}
-	      </p>
-
-	      {/* Озвучка системой: текст, который синтезатор произносит на динамике
-	          камеры. Отдельный блок ниже живой связи — это разные действия:
-	          здесь микрофон не нужен, а фразу можно подготовить заранее. */}
-	      <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
-	        <h4 style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>
-	          {t('speakPanel.title')}
-	        </h4>
-	        <SpeakPanel cameraId={cameraId} backchannel={!!status?.backchannel} />
-	      </div>
-	    </div>
-	  )
-	}
+    </div>
+  )
+}
 
 /** Строка «показатель — значение» в блоке состояния. */
 function StatusRow({ label, value }: { label: string; value: React.ReactNode }) {

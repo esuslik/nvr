@@ -244,7 +244,7 @@ func (h *LiveHandler) authorize(r *http.Request) (*domain.User, bool) {
 // иначе журнал СКУД протекал бы через поток в обход своего разграничения.
 func (h *LiveHandler) eventVisible(r *http.Request, user *domain.User) func(live.Event) bool {
 	// Администратор видит всё: у него полный доступ и к камерам, и к СКУД.
-	if user != nil && user.Role == domain.RoleAdmin {
+	if user != nil && user.IsAdmin() {
 		return nil
 	}
 

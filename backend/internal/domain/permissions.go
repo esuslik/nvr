@@ -137,6 +137,45 @@ var RolePresets = map[string][]string{
 	},
 }
 
+// Режимы вычисления прав пользователя.
+//
+// individual — права берутся напрямую из учётной записи (роль и галочки),
+// как работало раньше. group — права наследуются объединением прав всех ролей
+// тех групп пользователей, в которые входит учётная запись.
+const (
+	PermissionsModeIndividual = "individual"
+	PermissionsModeGroup      = "group"
+)
+
+// IsValidPermissionsMode проверяет допустимость режима наследования прав.
+func IsValidPermissionsMode(mode string) bool {
+	return mode == PermissionsModeIndividual || mode == PermissionsModeGroup
+}
+
+// RoleDefinition — описание роли из базы данных (системной или пользовательской).
+type RoleDefinition struct {
+	Slug        string          `json:"slug"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Permissions map[string]bool `json:"permissions"`
+	IsSystem    bool            `json:"is_system"`
+	IsAdmin     bool            `json:"is_admin"`
+	UserCount   int             `json:"user_count"`
+	GroupCount  int             `json:"group_count"`
+}
+
+// UserGroup — группа пользователей с набором ролей и составом участников.
+type UserGroup struct {
+	ID                   string   `json:"id"`
+	Name                 string   `json:"name"`
+	Description          string   `json:"description"`
+	RoleSlugs            []string `json:"role_slugs"`
+	UserIDs              []string `json:"user_ids"`
+	MemberCount          int      `json:"member_count"`
+	HasAdminRole         bool     `json:"has_admin_role"`
+	EffectivePermissions []string `json:"effective_permissions"`
+}
+
 // Roles — известные роли для интерфейса и проверок.
 var Roles = []string{RoleAdmin, RoleDispatcher, RoleOperator, RoleViewer}
 
@@ -150,6 +189,18 @@ func IsKnownRole(role string) bool {
 	return false
 }
 
+// IsAdmin отвечает, обладает ли пользователь полным административным доступом
+// с учётом выбранного режима прав (индивидуального или группового).
+func (u *User) IsAdmin() bool {
+	if u == nil {
+		return false
+	}
+	if u.PermissionsMode == PermissionsModeGroup {
+		return u.ResolvedAdmin
+	}
+	return u.Role == RoleAdmin
+}
+
 // HasPermission отвечает, разрешено ли пользователю действие.
 //
 // Администратору разрешено всё: роль важнее списка, иначе новая проверка права
@@ -159,13 +210,17 @@ func (u *User) HasPermission(perm string) bool {
 	if u == nil {
 		return false
 	}
-	if u.Role == RoleAdmin {
+	if u.IsAdmin() {
 		return true
 	}
-	if u.Permissions == nil {
+	source := u.Permissions
+	if u.PermissionsMode == PermissionsModeGroup {
+		source = u.ResolvedPermissions
+	}
+	if source == nil {
 		return false
 	}
-	granted, ok := u.Permissions[perm]
+	granted, ok := source[perm]
 	if !ok {
 		return false
 	}

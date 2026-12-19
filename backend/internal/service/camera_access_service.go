@@ -18,7 +18,7 @@ import (
 // почти сразу, но перезагрузка страницы не вызовет всплеск запросов.
 const cameraAccessCacheTTL = 30 * time.Second
 
-// cameraAccessRepo — то, что сервису нужно от хранилища.
+// CameraAccessRepo — то, что сервису нужно от хранилища.
 //
 // Интерфейс, а не структура: проверки доступа тестируются отдельно от базы,
 // а правила («пусто — ничего не видно», «администратор видит всё») должны
@@ -26,11 +26,12 @@ const cameraAccessCacheTTL = 30 * time.Second
 //
 // Записи выдачи здесь нет намеренно: она пишется одним разом на все виды
 // объектов (камеры, группы, контроллеры СКУД) — см. AccessGrantService.
-type cameraAccessRepo interface {
+type CameraAccessRepo interface {
 	CameraAccess(ctx context.Context, userID uuid.UUID) (bool, []uuid.UUID, error)
 	ListGroups(ctx context.Context) ([]domain.CameraGroup, error)
 	SaveGroup(ctx context.Context, id *uuid.UUID, name string, note string, cameraIDs []uuid.UUID) (*domain.CameraGroup, error)
 	DeleteGroup(ctx context.Context, id uuid.UUID) error
+	SetCameraGroups(ctx context.Context, cameraID uuid.UUID, groupIDs []uuid.UUID) error
 }
 
 // CameraAccess — вычисленный доступ пользователя к камерам.
@@ -76,13 +77,13 @@ type cameraAccessEntry struct {
 // копия правила в каждом месте рано или поздно разошлась бы с остальными,
 // и одна из точек осталась бы без проверки.
 type CameraAccessService struct {
-	repo cameraAccessRepo
+	repo CameraAccessRepo
 
 	mu    sync.Mutex
 	cache map[uuid.UUID]cameraAccessEntry
 }
 
-func NewCameraAccessService(repo cameraAccessRepo) *CameraAccessService {
+func NewCameraAccessService(repo CameraAccessRepo) *CameraAccessService {
 	return &CameraAccessService{
 		repo:  repo,
 		cache: make(map[uuid.UUID]cameraAccessEntry),
@@ -99,7 +100,7 @@ func (s *CameraAccessService) Access(ctx context.Context, user *domain.User) (Ca
 	if user == nil {
 		return CameraAccess{IDs: map[uuid.UUID]struct{}{}}, nil
 	}
-	if user.Role == domain.RoleAdmin {
+	if user.IsAdmin() {
 		return CameraAccess{All: true}, nil
 	}
 
@@ -219,6 +220,20 @@ func (s *CameraAccessService) SaveGroup(
 // DeleteGroup удаляет группу камер вместе с выдачами этой группы.
 func (s *CameraAccessService) DeleteGroup(ctx context.Context, id uuid.UUID) error {
 	if err := s.repo.DeleteGroup(ctx, id); err != nil {
+		return err
+	}
+	s.ForgetAll()
+	return nil
+}
+
+// SetCameraGroups обновляет принадлежность одной камеры к группам.
+// Сбрасываем кеш доступа целиком, так как изменение состава групп меняет
+// видимость этой камеры у пользователей, которым выданы затронутые группы.
+func (s *CameraAccessService) SetCameraGroups(ctx context.Context, cameraID uuid.UUID, groupIDs []uuid.UUID) error {
+	if groupIDs == nil {
+		groupIDs = []uuid.UUID{}
+	}
+	if err := s.repo.SetCameraGroups(ctx, cameraID, groupIDs); err != nil {
 		return err
 	}
 	s.ForgetAll()

@@ -19,19 +19,14 @@ import RecordingsPage from './pages/RecordingsPage'
 import LogsPage from './pages/LogsPage'
 import MajesticPage from './pages/MajesticPage'
 import RecognitionPage from './pages/RecognitionPage'
-import DetectionPage from './pages/DetectionPage'
 import ACSPage from './pages/ACSPage'
 import IntercomPage from './pages/IntercomPage'
 import IntercomAccountPage from './pages/IntercomAccountPage'
 import AccessPage from './pages/AccessPage'
 import PlansPage from './pages/PlansPage'
 import SwitchesPage from './pages/SwitchesPage'
-import SettingsPage from './pages/SettingsPage'
-import NotificationsPage from './pages/NotificationsPage'
-import TelegramBotPage from './pages/TelegramBotPage'
 import ServerSettingsPage from './pages/ServerSettingsPage'
 import ExternalAccessPage from './pages/ExternalAccessPage'
-import UsersPage from './pages/UsersPage'
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { isAuthenticated } = useAuth()
@@ -64,7 +59,7 @@ function RequirePermission({
   // отказ «нет прав» у администратора.
   if (!ready) return null
 
-  if (!can(perm)) {
+  if (!perm.split('|').some((p) => can(p.trim()))) {
     return (
       <div>
         <div className="card" style={{ padding: 24 }}>
@@ -106,6 +101,10 @@ export default function App() {
                       <CamerasPage />
                     </RequirePermission>
                   }
+                />
+                <Route
+                  path="/camera-catalog"
+                  element={<Navigate to="/server?tab=camera-models" replace />}
                 />
                 <Route
                   path="/cameras/:id"
@@ -296,11 +295,7 @@ export default function App() {
                 />
                 <Route
                   path="/settings"
-                  element={
-                    <RequirePermission perm="settings.manage">
-                      <SettingsPage />
-                    </RequirePermission>
-                  }
+                  element={<Navigate to="/server?tab=storage" replace />}
                 />
                 {/* Движки видеоаналитики: чем и на каком устройстве считать.
                     Право — на настройки сервера, потому что перезапуск
@@ -308,51 +303,27 @@ export default function App() {
                     камеру. */}
                 <Route
                   path="/detection"
-                  element={
-                    <RequirePermission perm="settings.manage">
-                      <DetectionPage />
-                    </RequirePermission>
-                  }
+                  element={<Navigate to="/server?tab=detection" replace />}
                 />
                 <Route
                   path="/notifications"
-                  element={
-                    <RequirePermission perm="settings.manage">
-                      <NotificationsPage />
-                    </RequirePermission>
-                  }
+                  element={<Navigate to="/server?tab=notifications" replace />}
                 />
-                {/* Страница сервера отдельная: здесь меняются системные
-                    настройки (время и сеть), и ошибка тут заметнее по
-                    последствиям, чем в настройках камер. */}
-                {/* Голосовое общение с системой: второй режим того же
-                    бота. Право — на настройки сервера: страница разрешает,
-                    кому можно задавать вопросы. */}
                 <Route
                   path="/telegram-bot"
-                  element={
-                    <RequirePermission perm="settings.manage">
-                      <TelegramBotPage />
-                    </RequirePermission>
-                  }
+                  element={<Navigate to="/server?tab=telegram-bot" replace />}
                 />
                 <Route
                   path="/server"
                   element={
-                    <RequirePermission perm="settings.manage">
+                    <RequirePermission perm="settings.manage|detection.manage|users.manage">
                       <ServerSettingsPage />
                     </RequirePermission>
                   }
                 />
-                {/* Пользователи: доступ к разделу только с правом
-                    users.manage — иначе любой мог бы выдать себе права. */}
                 <Route
                   path="/users"
-                  element={
-                    <RequirePermission perm="users.manage">
-                      <UsersPage />
-                    </RequirePermission>
-                  }
+                  element={<Navigate to="/server?tab=users" replace />}
                 />
               </Routes>
             </Layout>

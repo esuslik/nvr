@@ -34,7 +34,7 @@ func NewUserRepo(db *pgxpool.Pool) *UserRepo {
 // Общий список нужен потому, что учётную запись читают несколько запросов,
 // и колонка, забытая в одном из них, даёт странную картину: «заблокирован
 // при входе, но не в списке». Такое замечают только случайно.
-const userColumns = `id, username, password_hash, role, permissions, created_at,
+const userColumns = `id, username, password_hash, role, permissions_mode, permissions, created_at,
      blocked, blocked_until, block_reason, web_access, app_access, last_seen_at`
 
 // rowScanner — общее для pgx.Row и pgx.Rows: оба умеют Scan.
@@ -46,10 +46,13 @@ type rowScanner interface {
 func scanUser(s rowScanner) (*domain.User, error) {
 	var u domain.User
 	var perms []byte
-	err := s.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &perms, &u.CreatedAt,
+	err := s.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.PermissionsMode, &perms, &u.CreatedAt,
 		&u.Blocked, &u.BlockedUntil, &u.BlockReason, &u.WebAccess, &u.AppAccess, &u.LastSeenAt)
 	if err != nil {
 		return nil, err
+	}
+	if u.PermissionsMode == "" {
+		u.PermissionsMode = domain.PermissionsModeIndividual
 	}
 	if perms != nil {
 		json.Unmarshal(perms, &u.Permissions)
@@ -150,11 +153,16 @@ func (r *UserRepo) Create(ctx context.Context, u *domain.User, passwordHash stri
 	if err != nil {
 		return err
 	}
+	mode := u.PermissionsMode
+	if !domain.IsValidPermissionsMode(mode) {
+		mode = domain.PermissionsModeIndividual
+	}
+	u.PermissionsMode = mode
 	err = r.db.QueryRow(ctx, `
-		INSERT INTO users (username, password_hash, role, permissions, web_access, app_access)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO users (username, password_hash, role, permissions_mode, permissions, web_access, app_access)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING id, created_at
-	`, u.Username, passwordHash, u.Role, perms, u.WebAccess, u.AppAccess).Scan(&u.ID, &u.CreatedAt)
+	`, u.Username, passwordHash, u.Role, mode, perms, u.WebAccess, u.AppAccess).Scan(&u.ID, &u.CreatedAt)
 	return translateUserError(err)
 }
 
@@ -166,10 +174,15 @@ func (r *UserRepo) Update(ctx context.Context, u *domain.User) error {
 	if err != nil {
 		return err
 	}
+	mode := u.PermissionsMode
+	if !domain.IsValidPermissionsMode(mode) {
+		mode = domain.PermissionsModeIndividual
+	}
+	u.PermissionsMode = mode
 	_, err = r.db.Exec(ctx, `
-		UPDATE users SET username = $2, role = $3, permissions = $4,
-			web_access = $5, app_access = $6 WHERE id = $1
-	`, u.ID, u.Username, u.Role, perms, u.WebAccess, u.AppAccess)
+		UPDATE users SET username = $2, role = $3, permissions_mode = $4, permissions = $5,
+			web_access = $6, app_access = $7 WHERE id = $1
+	`, u.ID, u.Username, u.Role, mode, perms, u.WebAccess, u.AppAccess)
 	return translateUserError(err)
 }
 
@@ -185,11 +198,15 @@ func (r *UserRepo) Delete(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
-// CountAdmins считает администраторов: сервис не даёт удалить или разжаловать
-// последнего, иначе в систему никто не сможет войти с полными правами.
+// CountAdmins считает администраторов с прямым индивидуальным доступом:
+// сервис не даёт удалить, разжаловать или перевести в групповой режим последнего,
+// иначе система может остаться без гарантированного полного доступа.
 func (r *UserRepo) CountAdmins(ctx context.Context) (int, error) {
 	var count int
-	err := r.db.QueryRow(ctx, `SELECT count(*) FROM users WHERE role = $1`, domain.RoleAdmin).Scan(&count)
+	err := r.db.QueryRow(ctx, `
+		SELECT count(*) FROM users
+		WHERE role = $1 AND permissions_mode = $2
+	`, domain.RoleAdmin, domain.PermissionsModeIndividual).Scan(&count)
 	return count, err
 }
 

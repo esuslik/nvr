@@ -36,10 +36,12 @@ const minPasswordLength = 6
 
 // CreateUserRequest — создание пользователя.
 type CreateUserRequest struct {
-	Username    string          `json:"username"`
-	Password    string          `json:"password"`
-	Role        string          `json:"role"`
-	Permissions map[string]bool `json:"permissions"`
+	Username        string          `json:"username"`
+	Password        string          `json:"password"`
+	Role            string          `json:"role"`
+	PermissionsMode string          `json:"permissions_mode"`
+	Permissions     map[string]bool `json:"permissions"`
+	GroupIDs        []uuid.UUID     `json:"group_ids"`
 	// WebAccess и AppAccess — куда пускать учётную запись. Пусто — пускаем
 	// везде: новая учётная запись без доступа только запутала бы.
 	WebAccess *bool `json:"web_access"`
@@ -52,10 +54,12 @@ type CreateUserRequest struct {
 // nil в правах — «оставить как есть». Без этого правка имени сбрасывала бы
 // пароль или права.
 type UpdateUserRequest struct {
-	Username    *string          `json:"username"`
-	Password    *string          `json:"password"`
-	Role        *string          `json:"role"`
-	Permissions *map[string]bool `json:"permissions"`
+	Username        *string          `json:"username"`
+	Password        *string          `json:"password"`
+	Role            *string          `json:"role"`
+	PermissionsMode *string          `json:"permissions_mode"`
+	Permissions     *map[string]bool `json:"permissions"`
+	GroupIDs        *[]uuid.UUID     `json:"group_ids"`
 	// Куда пускать учётную запись. Указатели по той же причине, что и выше:
 	// nil означает «не менять», а не «выключить».
 	WebAccess *bool `json:"web_access"`
@@ -124,6 +128,10 @@ func (s *UserService) List(ctx context.Context) ([]domain.User, error) {
 		return nil, err
 	}
 
+	if err := s.hydrateUsers(ctx, users); err != nil {
+		log.Warn().Err(err).Msg("не удалось вычислить групповые права пользователей")
+	}
+
 	// Номер SIP дописываем отдельным запросом на весь список, а не разбираем
 	// его из строки пользователя: он живёт в таблице телефонии, и учётные
 	// записи без линии должны оставаться обычными записями.
@@ -173,12 +181,21 @@ func (s *UserService) Create(ctx context.Context, req CreateUserRequest) (*domai
 	if len(req.Password) < minPasswordLength {
 		return nil, fmt.Errorf("пароль: не короче %d символов", minPasswordLength)
 	}
-	role := req.Role
+	role := strings.TrimSpace(req.Role)
 	if role == "" {
 		role = domain.RoleViewer
 	}
-	if !domain.IsKnownRole(role) {
+	roleDef, err := s.repo.GetRole(ctx, role)
+	if err != nil {
 		return nil, errors.New("неизвестная роль")
+	}
+
+	mode := strings.TrimSpace(req.PermissionsMode)
+	if mode == "" {
+		mode = domain.PermissionsModeIndividual
+	}
+	if !domain.IsValidPermissionsMode(mode) {
+		return nil, errors.New("некорректный режим наследования прав")
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
@@ -186,18 +203,19 @@ func (s *UserService) Create(ctx context.Context, req CreateUserRequest) (*domai
 		return nil, fmt.Errorf("не удалось зашифровать пароль: %w", err)
 	}
 
-	// Права не передали — берём заготовку роли. Без этого созданный
+	// Права не передали — берём заготовку роли из БД. Без этого созданный
 	// «диспетчер» не мог бы ничего, и это выглядело бы как сломанный вход,
 	// а не как пустые права.
 	perms := req.Permissions
 	if len(perms) == 0 {
-		perms = presetPermissions(role)
+		perms = roleDef.Permissions
 	}
 
 	user := &domain.User{
-		Username:    username,
-		Role:        role,
-		Permissions: permissionsForStore(role, perms),
+		Username:        username,
+		Role:            role,
+		PermissionsMode: mode,
+		Permissions:     permissionsForStore(role, perms),
 		// Оба доступа включены по умолчанию: новая учётная запись без
 		// доступа только запутала бы — непонятно, что именно забыли выдать.
 		WebAccess: true,
@@ -215,6 +233,13 @@ func (s *UserService) Create(ctx context.Context, req CreateUserRequest) (*domai
 	if err := s.repo.Create(ctx, user, string(hash)); err != nil {
 		return nil, err
 	}
+	if len(req.GroupIDs) > 0 {
+		if err := s.repo.SetUserGroups(ctx, user.ID, req.GroupIDs); err != nil {
+			log.Warn().Err(err).Str("user", user.Username).
+				Msg("не удалось привязать нового пользователя к группам")
+		}
+	}
+	_ = s.hydrateUser(ctx, user)
 	// Линия SIP — часть учётной записи, а не отдельное действие: человек
 	// входит в приложение и должен сразу получить свой номер. Ошибку не
 	// возвращаем: учётная запись уже создана, а линию можно выдать позже —
@@ -291,28 +316,42 @@ func (s *UserService) Update(
 		user.Username = username
 	}
 
+	wasDirectAdmin := user.Role == domain.RoleAdmin && user.PermissionsMode == domain.PermissionsModeIndividual
+	var newRoleDef *domain.RoleDefinition
+
 	if req.Role != nil {
-		if !domain.IsKnownRole(*req.Role) {
+		rd, err := s.repo.GetRole(ctx, strings.TrimSpace(*req.Role))
+		if err != nil {
 			return nil, errors.New("неизвестная роль")
 		}
-		// Снятие роли администратора с последнего администратора оставило бы
-		// систему без полного доступа: настройки и пользователи стали бы
-		// недоступны никому.
-		if user.Role == domain.RoleAdmin && *req.Role != domain.RoleAdmin {
-			if err := s.ensureNotLastAdmin(ctx, "нельзя снять права администратора с последнего администратора"); err != nil {
-				return nil, err
-			}
+		newRoleDef = rd
+		user.Role = rd.Slug
+	}
+
+	if req.PermissionsMode != nil {
+		mode := strings.TrimSpace(*req.PermissionsMode)
+		if !domain.IsValidPermissionsMode(mode) {
+			return nil, errors.New("некорректный режим наследования прав")
 		}
-		user.Role = *req.Role
+		user.PermissionsMode = mode
+	}
+
+	// Снятие прямого индивидуального статуса администратора с последнего
+	// такого администратора оставило бы систему без гарантированного полного доступа.
+	isDirectAdmin := user.Role == domain.RoleAdmin && user.PermissionsMode == domain.PermissionsModeIndividual
+	if wasDirectAdmin && !isDirectAdmin {
+		if err := s.ensureNotLastAdmin(ctx, "нельзя снять права администратора с последнего администратора"); err != nil {
+			return nil, err
+		}
 	}
 
 	if req.Permissions != nil {
 		user.Permissions = permissionsForStore(user.Role, *req.Permissions)
-	} else if req.Role != nil {
+	} else if newRoleDef != nil {
 		// Роль поменяли, а права не передали: подставляем заготовку новой
-		// роли. Иначе у пользователя остались бы права прежней роли, и роль
-		// в списке противоречила бы возможностям.
-		user.Permissions = permissionsForStore(user.Role, presetPermissions(user.Role))
+		// роли из БД. Иначе у пользователя остались бы права прежней роли,
+		// и роль в списке противоречила бы возможностям.
+		user.Permissions = permissionsForStore(user.Role, newRoleDef.Permissions)
 	}
 
 	// Доступ по клиентам: меняем только то, что передали.
@@ -352,7 +391,13 @@ func (s *UserService) Update(
 	if err := s.repo.Update(ctx, user); err != nil {
 		return nil, err
 	}
+	if req.GroupIDs != nil {
+		if err := s.repo.SetUserGroups(ctx, id, *req.GroupIDs); err != nil {
+			return nil, err
+		}
+	}
 	s.forget(id)
+	_ = s.hydrateUser(ctx, user)
 	// Подпись линии идёт за именем владельца. Номер при этом не меняем:
 	// он уже прописан на телефоне, а имя — только подпись в списке.
 	if s.lines != nil {
@@ -376,7 +421,7 @@ func (s *UserService) Delete(ctx context.Context, id uuid.UUID, actor *domain.Us
 	if actor != nil && actor.ID == id {
 		return errors.New("нельзя удалить пользователя, под которым вы вошли")
 	}
-	if user.Role == domain.RoleAdmin {
+	if user.Role == domain.RoleAdmin && user.PermissionsMode == domain.PermissionsModeIndividual {
 		if err := s.ensureNotLastAdmin(ctx, "нельзя удалить последнего администратора"); err != nil {
 			return err
 		}
@@ -441,7 +486,7 @@ func (s *UserService) SetBlock(
 		// Администратора блокируем только если останется другой: иначе
 		// в систему станет некому войти и снимать блокировку придётся
 		// через базу.
-		if user.Role == domain.RoleAdmin {
+		if user.Role == domain.RoleAdmin && user.PermissionsMode == domain.PermissionsModeIndividual {
 			if err := s.ensureNotLastAdmin(ctx, "нельзя заблокировать последнего администратора"); err != nil {
 				return nil, err
 			}
@@ -501,6 +546,9 @@ func (s *UserService) GetCachedByID(ctx context.Context, id uuid.UUID) (*domain.
 	if err != nil {
 		return nil, err
 	}
+	if err := s.hydrateUser(ctx, user); err != nil {
+		return nil, err
+	}
 
 	s.mu.Lock()
 	s.cache[id] = userCacheEntry{user: user, at: time.Now()}
@@ -513,6 +561,16 @@ func (s *UserService) GetCachedByID(ctx context.Context, id uuid.UUID) (*domain.
 func (s *UserService) forget(id uuid.UUID) {
 	s.mu.Lock()
 	delete(s.cache, id)
+	s.mu.Unlock()
+}
+
+// InvalidateCache сбрасывает кеш всех пользователей.
+//
+// Вызывается при изменении ролей или групп пользователей: новые права должны
+// применяться на следующем же запросе, не дожидаясь истечения TTL кеша.
+func (s *UserService) InvalidateCache() {
+	s.mu.Lock()
+	s.cache = make(map[uuid.UUID]userCacheEntry)
 	s.mu.Unlock()
 }
 

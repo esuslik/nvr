@@ -50,6 +50,36 @@ func CameraTimezoneFromSettings(settings map[string]any) string {
 	return strings.TrimSpace(raw)
 }
 
+// CameraPrimaryGroupKey — ключ в cameras.settings с идентификатором основной
+// группы камеры. По умолчанию в боковом списке карточки камеры показываются
+// камеры именно из этой группы.
+const CameraPrimaryGroupKey = "primary_group_id"
+
+// ValidateCameraPrimaryGroup проверяет, что передана либо пустая строка (сброс
+// на автоматический выбор первой группы), либо корректный UUID.
+func ValidateCameraPrimaryGroup(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if _, err := uuid.Parse(raw); err != nil {
+		return fmt.Errorf("некорректный идентификатор основной группы %q", raw)
+	}
+	return nil
+}
+
+// CameraPrimaryGroupFromSettings извлекает ID основной группы камеры из settings.
+func CameraPrimaryGroupFromSettings(settings map[string]any) string {
+	if settings == nil {
+		return ""
+	}
+	raw, ok := settings[CameraPrimaryGroupKey].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(raw)
+}
+
 // CameraOSD — что и где показывать поверх живого видео камеры.
 //
 // Настройка на камеру, а не общая: на одной стене операторам нужны имена,
@@ -226,6 +256,9 @@ type Camera struct {
 	// из другого пояса: шкала и время архива ориентируются на пояс камеры,
 	// а не на локальное время браузера. Пусто — используется пояс сервера.
 	Timezone string `json:"timezone,omitempty"`
+	// PrimaryGroupID — идентификатор основной группы камеры: по умолчанию
+	// именно её камеры показываются в боковом списке на странице камеры.
+	PrimaryGroupID string `json:"primary_group_id,omitempty"`
 	// Stream — внешние RTSP-адреса. Только при `?streams=1`; nil означает
 	// «камере не назначен номер канала» либо ответ обычный.
 	Stream    *CameraStreamInfo `json:"stream,omitempty"`
@@ -499,9 +532,19 @@ type User struct {
 	ID           uuid.UUID      `json:"id"`
 	Username     string         `json:"username"`
 	PasswordHash string         `json:"-"`
-	Role         string         `json:"role"` // admin, operator, viewer
-	Permissions  map[string]any `json:"permissions,omitempty"`
-	CreatedAt    time.Time      `json:"created_at"`
+	Role            string         `json:"role"` // admin, dispatcher, operator, viewer или пользовательская роль
+	PermissionsMode string         `json:"permissions_mode"`
+	Permissions     map[string]any `json:"permissions,omitempty"`
+	// EffectivePerms — итоговые действующие права (с учётом наследования из групп).
+	// Заполняется сервисом для отображения в списке пользователей и /auth/me.
+	EffectivePerms map[string]bool `json:"effective_permissions,omitempty"`
+	// ResolvedPermissions и ResolvedAdmin — вычисленные права из групп при
+	// permissions_mode='group'. В JSON не отдаются: их читает HasPermission.
+	ResolvedPermissions map[string]any `json:"-"`
+	ResolvedAdmin       bool           `json:"-"`
+	// GroupIDs — идентификаторы групп пользователей, в которые входит учётная запись.
+	GroupIDs  []uuid.UUID `json:"group_ids,omitempty"`
+	CreatedAt time.Time   `json:"created_at"`
 
 	// Blocked — доступ закрыт администратором.
 	//
@@ -1416,6 +1459,18 @@ type CreateCameraRequest struct {
 	ChannelNumber *int `json:"channel_number,omitempty"`
 	// Timezone — часовой пояс камеры (IANA). Пусто = пояс сервера.
 	Timezone string `json:"timezone,omitempty"`
+	// PrimaryGroupID — основная группа камеры (UUID). Пусто = первая группа.
+	PrimaryGroupID string `json:"primary_group_id,omitempty"`
+	// Привязка к справочнику производителей/моделей и параметрам подключения
+	// (сохраняются в cameras.settings без изменения схемы таблицы cameras).
+	CatalogVendorID string `json:"catalog_vendor_id,omitempty"`
+	CatalogModelID  string `json:"catalog_model_id,omitempty"`
+	RTSPPort        *int   `json:"rtsp_port,omitempty"`
+	StreamChannel   *int   `json:"stream_channel,omitempty"`
+	SSHPort         *int   `json:"ssh_port,omitempty"`
+	WebPort         *int   `json:"web_port,omitempty"`
+	WebProtocol     string `json:"web_protocol,omitempty"`
+	WebPath         string `json:"web_path,omitempty"`
 }
 
 type UpdateCameraRequest struct {
@@ -1444,6 +1499,16 @@ type UpdateCameraRequest struct {
 	OSD *CameraOSD `json:"osd,omitempty"`
 	// Timezone — часовой пояс камеры (IANA). nil = не менять, "" = пояс сервера.
 	Timezone *string `json:"timezone,omitempty"`
+	// PrimaryGroupID — основная группа камеры (UUID). nil = не менять, "" = сбросить.
+	PrimaryGroupID  *string `json:"primary_group_id,omitempty"`
+	CatalogVendorID *string `json:"catalog_vendor_id,omitempty"`
+	CatalogModelID  *string `json:"catalog_model_id,omitempty"`
+	RTSPPort        *int    `json:"rtsp_port,omitempty"`
+	StreamChannel   *int    `json:"stream_channel,omitempty"`
+	SSHPort         *int    `json:"ssh_port,omitempty"`
+	WebPort         *int    `json:"web_port,omitempty"`
+	WebProtocol     *string `json:"web_protocol,omitempty"`
+	WebPath         *string `json:"web_path,omitempty"`
 }
 
 // ScanRequest — запрос на сканирование подсети для поиска камер

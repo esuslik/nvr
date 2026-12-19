@@ -32,7 +32,7 @@ function StorageSection({
   const overLimit = !!usage && value.backend === 'local' && value.max_used_percent > 0
     && usage.used_percent >= value.max_used_percent
   return (
-    <div className="card" style={{ marginBottom: 16 }}>
+    <div className="card" style={{ height: '100%' }}>
       <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, fontSize: 15 }}>
         {icon}
         {title}
@@ -185,7 +185,7 @@ function StorageSection({
   )
 }
 
-export default function SettingsPage() {
+export default function SettingsPage({ embedded = false }: { embedded?: boolean }) {
   const { success, error } = useToast()
   const { t } = useTranslation()
   const [loading, setLoading] = useState(true)
@@ -250,36 +250,56 @@ export default function SettingsPage() {
 
   return (
     <div>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20, flexWrap: 'wrap', gap: 8 }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 24 }}>{t('settingsPage.title')}</h1>
-          <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: 13 }}>
+      {embedded ? (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14, flexWrap: 'wrap', gap: 8 }}>
+          <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: 13 }}>
             {t('settingsPage.subtitle')}
           </p>
+          <button className="btn btn-primary btn-sm" onClick={save} disabled={saving || !dirty}>
+            {saving ? <Loader2 size={15} className="spin" /> : <Save size={15} />}
+            {dirty ? t('settingsPage.save') : t('settingsPage.saved')}
+          </button>
         </div>
-        <button className="btn btn-primary" onClick={save} disabled={saving || !dirty}>
-          {saving ? <Loader2 size={16} className="spin" /> : <Save size={16} />}
-          {dirty ? t('settingsPage.save') : t('settingsPage.saved')}
-        </button>
+      ) : (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20, flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <h1 style={{ margin: 0, fontSize: 24 }}>{t('settingsPage.title')}</h1>
+            <p style={{ margin: '4px 0 0', color: 'var(--text-secondary)', fontSize: 13 }}>
+              {t('settingsPage.subtitle')}
+            </p>
+          </div>
+          <button className="btn btn-primary" onClick={save} disabled={saving || !dirty}>
+            {saving ? <Loader2 size={16} className="spin" /> : <Save size={16} />}
+            {dirty ? t('settingsPage.save') : t('settingsPage.saved')}
+          </button>
+        </div>
+      )}
+
+      <div style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(420px, 100%), 1fr))',
+        gap: 16,
+        alignItems: 'stretch',
+        marginBottom: 16,
+      }}>
+        <StorageSection
+          title={t('settingsPage.recordingsTitle')}
+          icon={<HardDrive size={18} style={{ color: 'var(--accent)' }} />}
+          hint={t('settingsPage.recordingsHint')}
+          value={settings.storage}
+          usage={usage.find((u) => u.kind === 'recordings')}
+          onChange={(v) => patch('storage', v)}
+        />
+
+        <StorageSection
+          title={t('settingsPage.snapshotsTitle')}
+          icon={<CameraIcon size={18} style={{ color: 'var(--accent)' }} />}
+          hint={t('settingsPage.snapshotsHint')}
+          value={settings.snapshots}
+          usage={usage.find((u) => u.kind === 'snapshots')}
+          onChange={(v) => patch('snapshots', v)}
+        />
       </div>
-
-      <StorageSection
-        title={t('settingsPage.recordingsTitle')}
-        icon={<HardDrive size={18} style={{ color: 'var(--accent)' }} />}
-        hint={t('settingsPage.recordingsHint')}
-        value={settings.storage}
-        usage={usage.find((u) => u.kind === 'recordings')}
-        onChange={(v) => patch('storage', v)}
-      />
-
-      <StorageSection
-        title={t('settingsPage.snapshotsTitle')}
-        icon={<CameraIcon size={18} style={{ color: 'var(--accent)' }} />}
-        hint={t('settingsPage.snapshotsHint')}
-        value={settings.snapshots}
-        usage={usage.find((u) => u.kind === 'snapshots')}
-        onChange={(v) => patch('snapshots', v)}
-      />
 
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, padding: 12, borderRadius: 6, background: 'rgba(255,180,80,0.08)', fontSize: 12 }}>
         <AlertCircle size={14} style={{ marginTop: 2, flexShrink: 0, color: 'var(--warning)' }} />

@@ -182,6 +182,10 @@ func (h *CameraHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "timezone: " + err.Error()})
 		return
 	}
+	if err := domain.ValidateCameraPrimaryGroup(req.PrimaryGroupID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "primary_group_id: " + err.Error()})
+		return
+	}
 
 	cam, err := h.svc.Create(r.Context(), req)
 	if err != nil {
@@ -213,6 +217,12 @@ func (h *CameraHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if req.Timezone != nil {
 		if err := domain.ValidateCameraTimezone(*req.Timezone); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "timezone: " + err.Error()})
+			return
+		}
+	}
+	if req.PrimaryGroupID != nil {
+		if err := domain.ValidateCameraPrimaryGroup(*req.PrimaryGroupID); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "primary_group_id: " + err.Error()})
 			return
 		}
 	}

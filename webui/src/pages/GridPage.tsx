@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { camerasAPI, type Camera, type StreamInfo } from '../api/client'
+import { camerasAPI, cameraGroupsAPI, type Camera, type CameraGroup, type StreamInfo } from '../api/client'
 import LivePlayer from '../components/LivePlayer'
 import UnifiedCameraPlayer from '../components/UnifiedCameraPlayer'
 import LiveOsd from '../components/LiveOsd'
@@ -114,6 +114,8 @@ export default function GridPage() {  const toast = useToast()
   const { t } = useTranslation()
 
   const [cameras, setCameras] = useState<Camera[]>([])
+  const [groups, setGroups] = useState<CameraGroup[]>([])
+  const [groupFilter, setGroupFilter] = useState<string>('all')
   const [loading, setLoading] = useState(true)
   // Ошибка загрузки списка камер. Показываем её в панели вместе с кнопкой
   // «Повторить»: пустой список и вечная «Загрузка…» неотличимы от сбоя.
@@ -178,10 +180,15 @@ export default function GridPage() {  const toast = useToast()
       setLoading(true)
       setLoadError(false)
       try {
-        const res = await camerasAPI.list()
+        const [camRes, groupRes] = await Promise.all([
+          camerasAPI.list(),
+          // Если у роли нет доступа или групп ещё нет, сетка всё равно должна открываться.
+          cameraGroupsAPI.list().catch(() => ({ data: [] as CameraGroup[] })),
+        ])
         if (cancelled) return
-        const list = res.data || []
+        const list = camRes.data || []
         setCameras(list)
+        setGroups(groupRes.data || [])
 
         // Убираем из сохранённого набора камеры, которых больше нет.
         // Иначе после удаления камеры её идентификатор оставался бы в
@@ -204,6 +211,53 @@ export default function GridPage() {  const toast = useToast()
     load()
     return () => { cancelled = true }
   }, [toast, t, reloadKey])
+
+  // Фильтр боковой панели по группе камер и подсчёт доступных элементов.
+  const {
+    effectiveGroupFilter,
+    groupCounts,
+    ungroupedCount,
+    sidebarCameras,
+  } = useMemo(() => {
+    const visibleIds = new Set(cameras.map((c) => c.id))
+    const groupedIds = new Set<string>()
+    const counts = new Map<string, number>()
+
+    for (const g of groups) {
+      let count = 0
+      const seen = new Set<string>()
+      for (const camId of g.camera_ids ?? []) {
+        if (!visibleIds.has(camId) || seen.has(camId)) continue
+        seen.add(camId)
+        groupedIds.add(camId)
+        count++
+      }
+      counts.set(g.id, count)
+    }
+
+    const activeFilter =
+      groupFilter === 'all' || groupFilter === 'ungrouped' || groups.some((g) => g.id === groupFilter)
+        ? groupFilter
+        : 'all'
+
+    let list: Camera[]
+    if (activeFilter === 'all') {
+      list = cameras
+    } else if (activeFilter === 'ungrouped') {
+      list = cameras.filter((c) => !groupedIds.has(c.id))
+    } else {
+      const target = groups.find((g) => g.id === activeFilter)
+      const memberSet = new Set(target?.camera_ids ?? [])
+      list = cameras.filter((c) => memberSet.has(c.id))
+    }
+
+    return {
+      effectiveGroupFilter: activeFilter,
+      groupCounts: counts,
+      ungroupedCount: cameras.filter((c) => !groupedIds.has(c.id)).length,
+      sidebarCameras: list,
+    }
+  }, [cameras, groups, groupFilter])
 
   // Камеры, выбранные для показа. Порядок сохраняем тот, в котором их
   // отметили: оператор расставляет важные камеры первыми, и после
@@ -241,6 +295,7 @@ export default function GridPage() {  const toast = useToast()
           }),
         )
         if (cancelled) return
+        if (!results.some(Boolean)) return
         setStreams((prev) => {
           const next = { ...prev }
           for (const r of results) {
@@ -318,6 +373,21 @@ export default function GridPage() {  const toast = useToast()
     })
   }, [toast, t])
 
+  /** Загружает все отфильтрованные в панели камеры в сетку и при необходимости расширяет размер. */
+  const selectGroupInGrid = useCallback(() => {
+    if (sidebarCameras.length === 0) return
+    const ids = sidebarCameras.slice(0, MAX_TILES).map((c) => c.id)
+    setSelected(ids)
+    setExpandedId(null)
+    if (sidebarCameras.length > MAX_TILES) {
+      toast.info(t('gridPage.limitInfo', { max: MAX_TILES }))
+    }
+    if (totalCells < ids.length) {
+      const nextIdx = GRID_SIZES.findIndex((g) => g.cols * g.rows >= ids.length)
+      setGridIndex(nextIdx >= 0 ? nextIdx : GRID_SIZES.length - 1)
+    }
+  }, [sidebarCameras, totalCells, toast, t])
+
   /** Строит раскладку: выбранные камеры по порядку, остальные пустые. */
   const cells = useMemo<GridCell[]>(() => {
     const list: GridCell[] = selectedCameras.map((c) => ({ cameraId: c.id }))
@@ -359,7 +429,7 @@ export default function GridPage() {  const toast = useToast()
   const isOnline = (c: Camera) => c.status === 'online' || c.status === 'recording'
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 32px)' }}>
+    <div className="grid-page-root">
       {/* Панель управления */}
       <div className="card" style={{ marginBottom: 12, padding: '10px 14px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
@@ -369,7 +439,7 @@ export default function GridPage() {  const toast = useToast()
           </div>
 
           {/* Размер сетки */}
-          <div style={{ display: 'flex', gap: 4 }}>
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
             {GRID_SIZES.map((g, i) => (
               <button
                 key={g.label}
@@ -402,9 +472,9 @@ export default function GridPage() {  const toast = useToast()
       </div>
 
       {/* Основная область: сетка и панель выбора */}
-      <div style={{ display: 'flex', gap: 12, flex: 1, minHeight: 0 }}>
+      <div className="grid-workspace">
         {/* Сетка */}
-        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+        <div className="grid-stage">
           {expandedCamera ? (
             /* Развёрнутый просмотр: одна камера на всю область, основной поток */
             <div style={{
@@ -499,13 +569,10 @@ export default function GridPage() {  const toast = useToast()
           ) : (
             /* Сетка ячеек */
             <div
+              className="grid-cells"
               style={{
-                flex: 1,
-                display: 'grid',
-                gap: 8,
                 gridTemplateColumns: `repeat(${grid.cols}, minmax(0, 1fr))`,
                 gridTemplateRows: `repeat(${grid.rows}, 1fr)`,
-                minHeight: 0,
               }}
             >
               {cells.map((cell, idx) => {
@@ -513,8 +580,10 @@ export default function GridPage() {  const toast = useToast()
                   ? cameras.find((c) => c.id === cell.cameraId)
                   : null
 
-                // Камера уже получила разрешение на запуск.
-                const canPlay = camera && readyIds.has(camera.id) && isOnline(camera)
+                // Запускаем плеер только после того, как получены адреса потоков:
+                // иначе при медленном ответе /stream LivePlayer стартовал без URL,
+                // сразу падал в ошибку и не показывал видео до обновления страницы.
+                const canPlay = Boolean(camera && readyIds.has(camera.id) && isOnline(camera) && streams[camera.id])
 
                 if (!camera) {
                   return (
@@ -573,6 +642,7 @@ export default function GridPage() {  const toast = useToast()
                        */
                       <LivePlayer
                         key={`${camera.id}-${streamMode}`}
+                        className="grid-live-fill"
                         mseUrl={streamMode === 'sub' ? streams[camera.id]?.sub_mse_url : streams[camera.id]?.mse_url}
                         // WebRTC — запасной путь: если MSE в ячейке не поднялся,
                         // плеер перейдёт на него (или наоборот — порядок задаёт preferMse).
@@ -686,16 +756,51 @@ export default function GridPage() {  const toast = useToast()
         </div>
 
         {/* Панель выбора камер */}
-        <div style={{
-          width: 260, flexShrink: 0, display: 'flex', flexDirection: 'column',
-          background: 'var(--card-bg, #131a22)', borderRadius: 'var(--radius)',
-          border: '1px solid var(--border)', overflow: 'hidden',
-        }}>
+        <div className="grid-sidebar">
           <div style={{
             padding: '10px 12px', borderBottom: '1px solid var(--border)',
             fontWeight: 600, fontSize: 13,
+            display: 'flex', flexDirection: 'column', gap: 8,
           }}>
-            {t('gridPage.camerasTitle')}
+            <span>{t('gridPage.camerasTitle')}</span>
+            {groups.length > 0 && (
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <select
+                  className="input"
+                  value={effectiveGroupFilter}
+                  onChange={(e) => setGroupFilter(e.target.value)}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    fontSize: 12,
+                    padding: '5px 8px',
+                    marginBottom: 0,
+                  }}
+                >
+                  <option value="all">{t('gridPage.filterGroupAll')} ({cameras.length})</option>
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name} ({groupCounts.get(g.id) ?? 0})
+                    </option>
+                  ))}
+                  {ungroupedCount > 0 && (
+                    <option value="ungrouped">
+                      {t('gridPage.filterGroupUngrouped')} ({ungroupedCount})
+                    </option>
+                  )}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={selectGroupInGrid}
+                  disabled={sidebarCameras.length === 0}
+                  title={t('gridPage.selectGroupHint', { max: MAX_TILES })}
+                  style={{ flexShrink: 0, padding: '5px 8px', fontSize: 11 }}
+                >
+                  {t('gridPage.selectGroupInGrid')}
+                </button>
+              </div>
+            )}
           </div>
 
           <div style={{ flex: 1, overflowY: 'auto', padding: 6 }}>
@@ -715,12 +820,12 @@ export default function GridPage() {  const toast = useToast()
                   <RefreshCw size={13} /> {t('common.retry')}
                 </button>
               </div>
-            ) : cameras.length === 0 ? (
+            ) : sidebarCameras.length === 0 ? (
               <div style={{ padding: 12, color: 'var(--text-secondary)', fontSize: 13 }}>
                 {t('gridPage.noCameras')}
               </div>
             ) : (
-              cameras.map((camera) => {
+              sidebarCameras.map((camera) => {
                 const checked = selected.includes(camera.id)
                 const online = isOnline(camera)
 

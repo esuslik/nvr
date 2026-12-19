@@ -262,6 +262,38 @@ func (r *UserAccessRepo) DeleteGroup(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
+// SetCameraGroups перезаписывает набор групп для одной камеры.
+//
+// Нужен форме камеры: при редактировании карточки оператор отмечает группы,
+// в которые входит эта камера, не затрагивая остальные камеры этих групп.
+// JOIN с camera_groups гарантирует, что несуществующие group_id не вызовут
+// ошибку внешнего ключа, а просто отфильтруются.
+func (r *UserAccessRepo) SetCameraGroups(ctx context.Context, cameraID uuid.UUID, groupIDs []uuid.UUID) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `DELETE FROM camera_group_members WHERE camera_id = $1`, cameraID); err != nil {
+		return err
+	}
+	ids := orEmpty(groupIDs)
+	if len(ids) > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO camera_group_members (group_id, camera_id)
+			SELECT g.id, $1
+			  FROM camera_groups g
+			 WHERE g.id = ANY($2::uuid[])
+			ON CONFLICT DO NOTHING`,
+			cameraID, ids,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 // orEmpty превращает nil в пустой массив: unnest с NULL не вернул бы строк,
 // но полагаться на это в условии «ничего не выдано» не стоит.
 func orEmpty(ids []uuid.UUID) []uuid.UUID {

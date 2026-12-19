@@ -73,6 +73,7 @@ func applySettings(c *domain.Camera) {
 	// Переносим пояс в корень структуры, чтобы клиентам не разбирать settings
 	// вручную, а при отсутствии настройки оставалась пустая строка («пояс сервера»).
 	c.Timezone = domain.CameraTimezoneFromSettings(c.Settings)
+	c.PrimaryGroupID = domain.CameraPrimaryGroupFromSettings(c.Settings)
 }
 
 func (r *CameraRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Camera, error) {

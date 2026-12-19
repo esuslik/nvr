@@ -271,6 +271,7 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		// Признак «в сети» в списке людей: живая линия SIP или свежая
 		// активность в панели.
 		WithSipStatus(cfg.SipStatus)
+	cameraCatalogH := handlers.NewCameraCatalogHandler(postgres.NewCameraCatalogRepo(cfg.DB))
 	cameraH := handlers.NewCameraHandler(cfg.CameraSvc)
 	// Приём событий от самих камер: отдельная настройка камеры, потому что
 	// у части парка бортовой детекции нет, а у части она уже включена.
@@ -636,6 +637,16 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			r.Post("/users", userH.Create)
 			r.Put("/users/{id}", userH.Update)
 			r.Delete("/users/{id}", userH.Delete)
+
+			// Роли и группы пользователей (право users.manage проверяет middleware).
+			r.Get("/roles", userH.ListRoles)
+			r.Post("/roles", userH.CreateRole)
+			r.Put("/roles/{slug}", userH.UpdateRole)
+			r.Delete("/roles/{slug}", userH.DeleteRole)
+			r.Get("/user-groups", userH.ListUserGroups)
+			r.Post("/user-groups", userH.CreateUserGroup)
+			r.Put("/user-groups/{id}", userH.UpdateUserGroup)
+			r.Delete("/user-groups/{id}", userH.DeleteUserGroup)
 			// Код подключения мобильного приложения: администратор показывает
 			// его сотруднику как QR-код, чтобы тот не набирал ни адрес сервера,
 			// ни пароль на телефоне.
@@ -677,6 +688,15 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			r.Put("/camera-groups/{id}", accessH.SaveGroup)
 			r.Delete("/camera-groups/{id}", accessH.DeleteGroup)
 
+			// Справочник производителей и моделей камер.
+			r.Get("/camera-catalog/vendors", cameraCatalogH.ListVendors)
+			r.Post("/camera-catalog/vendors", cameraCatalogH.CreateVendor)
+			r.Put("/camera-catalog/vendors/{id}", cameraCatalogH.UpdateVendor)
+			r.Delete("/camera-catalog/vendors/{id}", cameraCatalogH.DeleteVendor)
+			r.Post("/camera-catalog/vendors/{vendorId}/models", cameraCatalogH.CreateModel)
+			r.Put("/camera-catalog/models/{id}", cameraCatalogH.UpdateModel)
+			r.Delete("/camera-catalog/models/{id}", cameraCatalogH.DeleteModel)
+
 			// Камеры
 			r.Get("/cameras", cameraH.List)
 			r.Post("/cameras", cameraH.Create)
@@ -710,6 +730,7 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 
 			r.Get("/cameras/{id}", cameraH.Get)
 			r.Patch("/cameras/{id}", cameraH.Update)
+			r.Put("/cameras/{id}/groups", accessH.SetCameraGroups)
 			r.Delete("/cameras/{id}", cameraH.Delete)
 
 			// Стримы
